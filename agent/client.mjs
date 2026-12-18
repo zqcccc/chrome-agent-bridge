@@ -63,6 +63,14 @@ export class Bridge {
     this.timeoutMs = opts.timeoutMs || 60000;
     this.agentId = opts.agentId || process.env.AGENT_ID || `agent-${process.pid}`;
     this.agentName = opts.agentName || process.env.AGENT_NAME || this.agentId;
+    this._agent = new http.Agent({ keepAlive: true, keepAliveMsecs: 30000, maxSockets: 16 });
+    this._agent.on("free", (socket) => {
+      if (socket && typeof socket.unref === "function") socket.unref();
+    });
+  }
+
+  close() {
+    if (this._agent) this._agent.destroy();
   }
 
   base() { return `http://${this.host}:${this.port}`; }
@@ -77,6 +85,7 @@ export class Bridge {
       const httpMethod = method === "/status" ? "GET" : "POST";
       const req = http.request(url, {
         method: httpMethod,
+        agent: this._agent,
         headers: {
           "Content-Type": "application/json",
           "Authorization": `Bearer ${this.token}`,

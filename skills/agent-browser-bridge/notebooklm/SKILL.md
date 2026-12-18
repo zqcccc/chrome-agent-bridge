@@ -98,7 +98,7 @@ node "$NB/ask.mjs" <tabId> "请总结这个视频的核心观点" --timeout 1200
 
 5. **页面有强 CSP（Trusted Type）**
    `page.evaluate` 会报 `EVAL_ERROR: Evaluating a string as JavaScript violates...`。
-   一律用 `scripts/cdp-eval.mjs`（走 CDP `Runtime.evaluate`，不受 CSP 约束）。
+   一律用 `<bb> eval` 或 `rpc.ev()`（底层 `page.evalCdp`，走 CDP `Runtime.evaluate`，不受 CSP 约束）。
 
 6. **域名会重定向**：`notebooklm.google.com` → `notebook.google.com`（产品改名 Gemini Notebook）。
    判定失败看 URL 尾巴是不是 `?location=unsupported`。

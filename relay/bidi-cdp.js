@@ -330,21 +330,28 @@ class CdpOverBidi extends EventEmitter {
     return s;
   }
 
-  // 焦点所在的 frame：沿 activeElement 进入 iframe，直到焦点停在具体元素上。
-  // 不用 document.hasFocus()：窗口不在前台或标签页在后台时它恒为 false，而 CDP insertText 照样生效。
+  // 焦点所在的 frame：仅在顶层 activeElement 是 iframe/frame 时才拉取树并并发探测子 frame。
   async _focusedContext(client, ctx) {
+    const topRes = await this._evaluate(client, ctx, FOCUS_PROBE, { sandbox: SANDBOX });
+    if (!topRes || !topRes.result || topRes.result.value !== "frame") return ctx;
     const tree = await client.send("browsingContext.getTree", { root: ctx });
     let node = tree.contexts[0];
     for (;;) {
-      const r = await this._evaluate(client, node.context, FOCUS_PROBE, { sandbox: SANDBOX });
-      if (r.result.value !== "frame" || !node.children || !node.children.length) return node.context;
-      let next = null;
-      for (const child of node.children) {
-        const cr = await this._evaluate(client, child.context, FOCUS_PROBE, { sandbox: SANDBOX });
-        if (cr.result.value !== "none") { next = child; break; }
-      }
-      if (!next) return node.context;
-      node = next;
+      if (!node || !node.children || !node.children.length) return (node && node.context) || ctx;
+      const probes = await Promise.all(
+        node.children.map(async (child) => {
+          try {
+            const cr = await this._evaluate(client, child.context, FOCUS_PROBE, { sandbox: SANDBOX });
+            return { child, val: cr && cr.result && cr.result.value };
+          } catch (e) {
+            return { child, val: "none" };
+          }
+        })
+      );
+      const hit = probes.find((x) => x.val && x.val !== "none");
+      if (!hit) return node.context;
+      if (hit.val !== "frame") return hit.child.context;
+      node = hit.child;
     }
   }
 }

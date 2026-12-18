@@ -9,15 +9,17 @@ const WAIT_KINDS = { ready: "page.waitForReady", url: "page.waitForUrl", selecto
 const RECORD_ACTIONS = ["start", "stop", "status", "get", "clear"];
 const READ_TEXT_PREVIEW = 6000;
 const SNAP_LINES = 80;
+const FAST_BLOCK_RESOURCES = ["image", "media", "font"];
 
 const COMMANDS = {
   status: ["", "host 状态：版本、扩展连接、停止状态"],
   methods: ["[method]", "列出全部 RPC 方法与参数；给方法名只看一个"],
   call: ["<method> [json]", "调用任意 RPC，如 call page.info '{\"tabId\":1}'"],
+  batch: ["<tabId> <stepsJson> [--continue]", "单往返顺序执行同 tab 多步 RPC（--continue 遇错继续）"],
   errors: ["[tabId]", "近期错误与错误码统计"],
   tabs: ["", "列出标签页（* 为活动页）"],
   open: ["<url> [--exact]", "打开网址：复用非活动同类 tab，否则静默新开后台 tab"],
-  read: ["<url|tabId> [--keep-open] [--json]", "一键读网页正文、主链接与阻断诊断"],
+  read: ["<url|tabId> [--fast] [--keep-open] [--json]", "一键读网页正文、主链接与阻断诊断（--fast 屏蔽图片/媒体/字体）"],
   snap: ["<tabId> [compact|elements|a11y|text|full]", "页面快照，compact 输出 [e1] 元素编号"],
   click: ["<tabId> <selector|@e1>", "DOM 点击 el.click()"],
   "click-real": ["<tabId> <selector|@e1 | x y>", "CDP 真实鼠标点击"],
@@ -77,6 +79,12 @@ async function run(rpc) {
       const params = pos[1] ? JSON.parse(pos[1]) : {};
       return print(await rpc.callRaw(pos[0], params, params.timeoutMs ? params.timeoutMs + 5000 : 30000));
     }
+    case "batch": {
+      need(2);
+      const steps = JSON.parse(pos[1]);
+      if (!Array.isArray(steps)) throw new BridgeRpcError("BAD_PARAMS", `steps 应为 JSON 数组\n${usage(cmd)}`, cmd);
+      return print(await rpc.batch(tab(), steps, { stopOnError: !flags.has("--continue") }));
+    }
     case "errors": {
       const r = await rpc.recentErrors({ tabId: pos[0] ? tab() : undefined, limit: 20 });
       console.log(`近期错误 ${r.matched}/${r.total} 条  分布 ${JSON.stringify(r.byCode)}`);
@@ -96,7 +104,11 @@ async function run(rpc) {
     case "read": {
       need(1);
       const params = /^\d+$/.test(pos[0]) ? { tabId: Number(pos[0]) } : { url: pos[0] };
-      const r = await rpc.readPage({ ...params, keepOpen: flags.has("--keep-open") });
+      const r = await rpc.readPage({
+        ...params,
+        keepOpen: flags.has("--keep-open"),
+        ...(flags.has("--fast") ? { blockResources: FAST_BLOCK_RESOURCES } : {}),
+      });
       if (flags.has("--json")) return print(r);
       console.log(`== ${r.title || "(无标题)"} ==\n${r.url}  tab #${r.tabId}${r.closed ? "（已关闭）" : ""}  正文 ${r.textLength} 字${r.truncated ? "（已截断）" : ""}`);
       if (r.blocker) console.log(`⚠ 阻断: ${JSON.stringify(r.blocker)}`);

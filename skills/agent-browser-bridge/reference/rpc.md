@@ -25,6 +25,7 @@ curl -s -X POST http://127.0.0.1:8778/rpc -H "Authorization: Bearer $(cat ~/.chr
 | `bridge.connect` | 让扩展连接 WS 通道（通常无需手动调用） | — |
 | `bridge.disconnect` | 断开扩展的 WS 通道 | — |
 | `bridge.recentErrors` | host 内存里最近 100 条失败请求与按错误码统计 | `tabId`: number — 只看该 tab，可选<br>`limit`: number — 返回条数，默认 20 |
+| `bridge.batch` | 单次 RPC 在扩展内顺序执行同 tab 多步操作，共享借用调试会话与单次指示器更新 | `tabId`: number — 默认作用于每个未指定 tabId 的步骤<br>`steps*`: Array<{ method: string, params?: object }> — 顺序执行的 RPC 步骤清单<br>`stopOnError`: boolean — 某步失败时是否立即中止，默认 true |
 | `extension.reload` | 扩展自重载（先回响应再重载，该次响应可能丢失，属正常） | `delayMs`: number — 延迟毫秒，默认 300 |
 
 ## 停止 / 恢复
@@ -78,7 +79,7 @@ curl -s -X POST http://127.0.0.1:8778/rpc -H "Authorization: Bearer $(cat ~/.chr
 
 | 方法 | 说明 | 参数（* 为必填） |
 |---|---|---|
-| `page.read` | 一键读网页：打开/复用 tab → 等就绪 → 提取正文、标题、主链接与阻断诊断 → 关闭本次新建的 tab | `url`: string — 与 tabId 二选一<br>`tabId`: number — 读已有 tab；同时传 url 则先跳转<br>`match`: string — tabs.resolve 的匹配方式<br>`maxLength`: number — 正文最大字符数，默认 20000<br>`includeLinks`: boolean — 默认 true<br>`maxLinks`: number — 默认 30<br>`keepOpen`: boolean — 保留新建的 tab，默认 false<br>`waitMs`: number — 就绪后额外等待，上限 10000<br>`timeoutMs`: number — 默认 45000 |
+| `page.read` | 一键读网页：打开/复用 tab → 等就绪 → 提取正文、标题、主链接与阻断诊断 → 关闭本次新建的 tab | `url`: string — 与 tabId 二选一<br>`tabId`: number — 读已有 tab；同时传 url 则先跳转<br>`match`: string — tabs.resolve 的匹配方式<br>`maxLength`: number — 正文最大字符数，默认 20000<br>`includeLinks`: boolean — 默认 true<br>`maxLinks`: number — 默认 30<br>`keepOpen`: boolean — 保留新建的 tab，默认 false<br>`waitMs`: number — 就绪后额外等待，上限 10000<br>`blockResources`: string[] — 可选屏蔽资源类型（如 image/media/font），仅 Chrome 生效<br>`timeoutMs`: number — 默认 45000 |
 | `page.snapshot` | 页面快照。compact 模式输出 `[e1] button "搜索"` 形式的元素清单，元素编号可直接用于 click/type | `tabId*`: number<br>`mode`: string — compact（推荐）\| elements \| a11y \| text \| full<br>`includeText`: boolean — 附带正文<br>`maxElements`: number — compact 最多元素数，默认 200<br>`maxDepth`: number — a11y 深度<br>`maxNodes`: number — a11y 节点上限 |
 | `page.inspect` | 只读探查：overview（阻断诊断 blocker、弹窗、可滚动容器）\| links \| media \| scroll \| modal \| sel | `tabId*`: number<br>`focus`: string — 默认 overview<br>`selector`: string — focus=sel 时必填<br>`limit`: number<br>`world`: string — MAIN \| ISOLATED |
 | `page.evaluate` | 在页面执行 JS 表达式并取回值（MAIN world；遇 CSP 拦截自动改走 CDP） | `tabId*`: number<br>`expression*`: string<br>`awaitPromise`: boolean<br>`world`: string — MAIN（默认）\| ISOLATED |

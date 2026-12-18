@@ -3,6 +3,13 @@
 **什么时候读本文件**：用户要求在 Firefox 里操作；`/status` 返回 `"browser":"firefox"`；
 或在 Firefox 上遇到 `BIDI_UNAVAILABLE` / `CDP_UNSUPPORTED`。
 
+> ⚠️ **Firefox 版容易被风控识别，默认用 Chrome**。Remote Agent 开启期间 `navigator.webdriver === true`，对该 Firefox 进程内的所有页面生效，桥无法隐藏；地址栏还会一直显示机器人图标。
+> - 只在用户明确要求 Firefox 时使用。
+> - 有风控的站点（小红书、BOSS 直聘、知乎、大众点评、公众号后台、网银、电商下单等）不用 Firefox；用户坚持时先说明痕迹与封号风险，得到确认再操作。
+> - Firefox 上出现验证码、滑块、登录失效、请求被拒，先归因于 `navigator.webdriver`：停止操作，建议改用 Chrome，不要重试。
+>
+> 痕迹的完整清单见下文「使用痕迹」。
+
 ## 选浏览器：只改一个环境变量
 
 Chrome 与 Firefox 各有一个本地 host，**RPC 方法、参数、返回结构、错误码相同**，区别只有端口：
@@ -16,7 +23,7 @@ Chrome 与 Firefox 各有一个本地 host，**RPC 方法、参数、返回结�
 
 ```bash
 BRIDGE_BROWSER=firefox node <skill 目录>/scripts/preflight.mjs
-BRIDGE_BROWSER=firefox node <skill 目录>/scripts/cdp-eval.mjs <tabId> "document.title"
+BRIDGE_BROWSER=firefox node <skill 目录>/scripts/bb.mjs eval <tabId> "document.title"
 ```
 
 ```js
@@ -76,11 +83,9 @@ node <chrome-agent-bridge 仓库根>/relay/firefox-launch.js                # �
 | `DEBUGGER_BUSY` | 用户开 DevTools 时出现 | 不会出现 |
 | 页面标题 / 指示器 / 停止按钮 / 租约 / `agent.stop` | 相同 | 相同 |
 
-`navigator.webdriver=true` 是 Firefox 方案的固有代价。对 BOSS 直聘、小红书等风控严格的站点，优先用 Chrome。
-
 ## 使用痕迹：用户和网页能看到什么
 
-Firefox 上的痕迹比 Chrome 明显，且大部分在桥没有操作时也存在。开工前向用户说明，风控严格的站点改用 Chrome。
+Firefox 上的痕迹比 Chrome 明显，且大部分在桥没有操作时也存在。开工前向用户说明。
 
 **Firefox 独有**（v0.3.15 实测）：
 
@@ -94,6 +99,8 @@ Firefox 上的痕迹比 Chrome 明显，且大部分在桥没有操作时也存�
 
 - 标题被改为 `● [<agentName>] 接管中 | 原标题`，`document.title` 可读到。
 - `<html>` 下插入指示器节点：`#agent-bridge-control-status`（接管标记）、`#agent-bridge-stop`（「停止 Agent」按钮）、`#agent-bridge-cursor`（虚拟光标）与点击波纹。
+
+**别浪费时间在改 pref 上**（Firefox 159 实测）：`dom.webdriver.enabled=false` 已经无效——该 pref 在 159 的 XUL 里搜不到，写进 `user.js` 后 `navigator.webdriver` 仍为 `true`；图标那边唯一相关的 `browser.chrome.disableRemoteControlCueForTests` 额外要求 `Cu.isInAutomation`（正常启动不成立），同样关不掉。图标本体是 `chrome://browser/skin/remote-control.svg`，触发条件是 `browser.js` 的 `gRemoteControl.getRemoteControlComponent()` 里 `Marionette.running || RemoteAgent.running` 成立，属于 Firefox 有意让用户看见的设计。
 
 ## `session.send` 在 Firefox 上支持的 CDP 方法
 

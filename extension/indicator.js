@@ -14,6 +14,9 @@
   let currentX = -1000;
   let currentY = -1000;
   let controlBadge = null;
+  let controlDot = null;
+  let controlPrefix = null;
+  let controlName = null;
   let controlTimer = null;
   let controlHideTimer = null;
   let controlEverActive = false;
@@ -159,7 +162,7 @@
   // ---------- 标签页接管状态 ----------
   // 视觉状态放在页面右上角；document.title 前缀直接标记 Chrome 标签页，扩展图标也有辅助 badge。
   // 没有新的页面控制请求后自动变为「已放开」，不把短暂读页面误报成持续接管。
-  function setControl(state, agentName, agentId) {
+  function setControl(state, agentName, agentId, opts) {
     if (!isTop) return;
     const active = state === "active";
     if (agentName || agentId) {
@@ -177,7 +180,8 @@
       if (titleBeforeControl === null) {
         titleBeforeControl = cleanTitle;
       }
-      document.title = `● [${displayName}] 接管中 | ${titleBeforeControl}`;
+      const nextTitle = `● [${displayName}] 接管中 | ${titleBeforeControl}`;
+      if (document.title !== nextTitle) document.title = nextTitle;
     } else {
       if (titleBeforeControl !== null) {
         document.title = titleBeforeControl;
@@ -200,9 +204,12 @@
       controlHideTimer = setTimeout(hideControlBadge, CONTROL_RELEASED_MS);
     }
 
-    try {
-      chrome.runtime.sendMessage({ type: "bridge.tabControl", state: active ? "active" : "released", agentDisplay: displayName });
-    } catch (e) { /* noop */ }
+    // 由 background 主动下发的 setControl 不再反向回发 bridge.tabControl，消除 IPC 环路
+    if (!opts || !opts.fromBackground) {
+      try {
+        chrome.runtime.sendMessage({ type: "bridge.tabControl", state: active ? "active" : "released", agentDisplay: displayName });
+      } catch (e) { /* noop */ }
+    }
     if (active) controlTimer = setTimeout(() => setControl("released"), CONTROL_IDLE_MS);
   }
 
@@ -219,6 +226,18 @@
         "box-shadow:0 10px 26px rgba(15,23,42,.20);z-index:2147483647;",
         `transition:opacity ${CONTROL_FADE_MS}ms ease,transform ${CONTROL_FADE_MS}ms ease;`,
       ].join("");
+
+      controlDot = document.createElement("span");
+      controlDot.style.cssText = "width:8px;height:8px;border-radius:50%;flex-shrink:0;";
+      const wrap = document.createElement("span");
+      wrap.style.cssText = "display:flex;align-items:center;gap:4px;";
+      controlPrefix = document.createElement("span");
+      controlName = document.createElement("span");
+      controlName.style.cssText = "max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+      wrap.appendChild(controlPrefix);
+      wrap.appendChild(controlName);
+      controlBadge.appendChild(controlDot);
+      controlBadge.appendChild(wrap);
       document.documentElement.appendChild(controlBadge);
     }
     controlBadge.style.display = "flex";
@@ -226,11 +245,13 @@
     controlBadge.style.transform = "translateY(0)";
     controlBadge.style.background = active ? "#1d4ed8" : "#334155";
     controlBadge.style.color = "#fff";
-    
-    const safeDisplay = escapeHtml(displayName);
-    controlBadge.innerHTML = active
-      ? `<span style="width:8px;height:8px;border-radius:50%;background:#86efac;box-shadow:0 0 0 3px rgba(134,239,172,.22);flex-shrink:0;"></span><span style="display:flex;align-items:center;gap:4px;"><span>接管:</span><strong style="font-weight:700;color:#93c5fd;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${safeDisplay}</strong></span>`
-      : `<span style="width:8px;height:8px;border-radius:50%;background:#cbd5e1;flex-shrink:0;"></span><span style="display:flex;align-items:center;gap:4px;"><span>已放开:</span><span style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${safeDisplay}</span></span>`;
+
+    controlDot.style.background = active ? "#86efac" : "#cbd5e1";
+    controlDot.style.boxShadow = active ? "0 0 0 3px rgba(134,239,172,.22)" : "none";
+    controlPrefix.textContent = active ? "接管:" : "已放开:";
+    controlName.style.fontWeight = active ? "700" : "400";
+    controlName.style.color = active ? "#93c5fd" : "#fff";
+    controlName.textContent = displayName;
   }
 
   // 淡出并移除接管状态条。用 opacity + transform 过渡而不是直接 display:none，
@@ -243,6 +264,9 @@
     controlBadge.style.transform = "translateY(-6px)";
     const el = controlBadge;
     controlBadge = null;
+    controlDot = null;
+    controlPrefix = null;
+    controlName = null;
     setTimeout(() => el.remove(), CONTROL_FADE_MS + 40);
   }
 
@@ -367,7 +391,7 @@
           sendResponse({ ok: true });
           break;
         case "setControl":
-          setControl(msg.state, msg.agentName, msg.agentId);
+          setControl(msg.state, msg.agentName, msg.agentId, { fromBackground: msg.fromBackground !== false });
           sendResponse({ ok: true });
           break;
         case "showStop":

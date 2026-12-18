@@ -126,11 +126,12 @@ export function unwrap(resp) {
 }
 
 export class Rpc {
-  constructor({ port = DEFAULT_PORT, token = readToken(), agentId, agentName } = {}) {
+  constructor({ port = DEFAULT_PORT, token = readToken(), agentId, agentName, transport = "http" } = {}) {
     this.port = port;
     this.token = token;
     this.agentId = agentId || process.env.AGENT_ID || `agent-${process.pid}`;
     this.agentName = agentName || process.env.AGENT_NAME || this.agentId;
+    this.transport = transport;
     this._attached = new Set();
     this._claimed = new Set();
     // 每个 tab 的连续失败计数：同一个 tab 上反复出现「上下文类」错误说明它已经废了。
@@ -139,17 +140,105 @@ export class Rpc {
     // 每次都只多花几秒，但累积起来把一个简单任务拖成了事故。
     this._strikes = new Map();
     this.maxStrikes = 3;
+    // 持久 HTTP 连接池：空闲 socket 立刻 unref，确保短命 CLI 进程零额外退出延迟
+    this._agent = new http.Agent({ keepAlive: true, keepAliveMsecs: 30000, maxSockets: 16 });
+    this._agent.on("free", (socket) => {
+      if (socket && typeof socket.unref === "function") socket.unref();
+    });
+    this._ws = null;
+    this._wsConnecting = null;
+    this._wsPending = new Map();
+    this._wsSeq = 0;
+    this._stopListeners = new Set();
     activeRpcInstances.add(this);
     installProcessHooks();
   }
 
-  /** 释放当前实例持有的全部 CDP 会话与 Tab 租约。 */
+  /** 释放当前实例持有的全部 CDP 会话、Tab 租约与底层连接。 */
   async cleanup() {
     for (const tabId of [...this._attached]) {
       await this.detach(tabId);
     }
     for (const tabId of [...this._claimed]) {
       await this.releaseTab(tabId).catch(() => {});
+    }
+    if (this._ws) {
+      try { this._ws.close(); } catch {}
+      this._ws = null;
+    }
+    for (const [, p] of this._wsPending) {
+      clearTimeout(p.timer);
+      p.reject(new BridgeRpcError("CONNECTION_REFUSED", "RPC 客户端已关闭", p.method));
+    }
+    this._wsPending.clear();
+    if (this._agent) this._agent.destroy();
+  }
+
+  onStopEvent(fn) {
+    if (typeof fn === "function") this._stopListeners.add(fn);
+    return () => this._stopListeners.delete(fn);
+  }
+
+  async _ensureWs() {
+    if (typeof WebSocket !== "function") return null;
+    if (this._ws && this._ws.readyState === WebSocket.OPEN) return this._ws;
+    if (this._wsConnecting) return this._wsConnecting;
+    const url = `ws://127.0.0.1:${this.port}/bridge?token=${encodeURIComponent(this.token)}&agentId=${encodeURIComponent(this.agentId)}&name=${encodeURIComponent(this.agentName)}`;
+    this._wsConnecting = new Promise((resolve) => {
+      let settled = false;
+      const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+      let ws;
+      try { ws = new WebSocket(url); } catch { return done(null); }
+      const timer = setTimeout(() => {
+        try { ws.close(); } catch {}
+        done(null);
+      }, 3000);
+      if (timer.unref) timer.unref();
+      ws.onopen = () => {
+        clearTimeout(timer);
+        this._ws = ws;
+        done(ws);
+      };
+      ws.onerror = () => {
+        clearTimeout(timer);
+        done(null);
+      };
+      ws.onmessage = (ev) => {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch { return; }
+        if (msg.type === "event") {
+          if (msg.event === "agent.stop" || msg.event === "agent.resume") {
+            for (const fn of this._stopListeners) { try { fn(msg); } catch {} }
+          }
+          return;
+        }
+        if (msg.id !== undefined && this._wsPending.has(String(msg.id))) {
+          const p = this._wsPending.get(String(msg.id));
+          this._wsPending.delete(String(msg.id));
+          clearTimeout(p.timer);
+          if (!msg.ok) {
+            const e = msg.error || {};
+            const code = e.code || "RPC_ERROR";
+            if (p.tabId) this._noteFailure(p.tabId, code);
+            p.reject(new BridgeRpcError(code, e.message || "未知错误", p.method, e.details));
+          } else {
+            p.resolve(msg.result);
+          }
+        }
+      };
+      ws.onclose = () => {
+        if (this._ws === ws) this._ws = null;
+        for (const [id, p] of this._wsPending) {
+          clearTimeout(p.timer);
+          p.reject(new BridgeRpcError("CONNECTION_REFUSED", "WS 连接已断开", p.method));
+          this._wsPending.delete(id);
+        }
+      };
+    });
+    try {
+      return await this._wsConnecting;
+    } finally {
+      this._wsConnecting = null;
     }
   }
 
@@ -183,7 +272,7 @@ export class Rpc {
 
   _noteFailure(tabId, code) {
     // 只有「tab 本身坏了」才算 strike；业务错误（如元素不存在）不算。
-    const TAB_LEVEL = new Set(["PAGE_CONTEXT_TIMEOUT", "TAB_GONE", "TAB_DISCARDED", "SESSION_ATTACH_FAILED", "ATTACH_FAILED", "UNSUPPORTED_URL", "DEBUGGER_BUSY"]);
+    const TAB_LEVEL = new Set(["PAGE_CONTEXT_TIMEOUT", "TAB_GONE", "TAB_DISCARDED", "ERROR_PAGE", "SESSION_ATTACH_FAILED", "ATTACH_FAILED", "UNSUPPORTED_URL", "DEBUGGER_BUSY"]);
     if (!TAB_LEVEL.has(code)) return;
     const n = (this._strikes.get(tabId) || 0) + 1;
     this._strikes.set(tabId, n);
@@ -227,7 +316,7 @@ export class Rpc {
     return new Promise((resolve, reject) => {
       const req = http.request(
         {
-          host: "127.0.0.1", port: this.port, path: pathname, method: "POST",
+          host: "127.0.0.1", port: this.port, path: pathname, method: "POST", agent: this._agent,
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${this.token}`,
@@ -280,7 +369,28 @@ export class Rpc {
     return this._send(method, params, timeoutMs);
   }
 
-  _send(method, params, timeoutMs) {
+  async _send(method, params, timeoutMs) {
+    if (this.transport === "ws") {
+      const ws = await this._ensureWs();
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        return new Promise((resolve, reject) => {
+          const id = `w-${++this._wsSeq}`;
+          const timer = setTimeout(() => {
+            this._wsPending.delete(id);
+            reject(new BridgeRpcError("TIMEOUT", `请求超时 ${timeoutMs}ms`, method));
+          }, timeoutMs + CLIENT_TIMEOUT_MARGIN_MS);
+          if (timer.unref) timer.unref();
+          this._wsPending.set(id, { resolve, reject, timer, method, tabId: params && params.tabId });
+          try {
+            ws.send(JSON.stringify({ id, method, params, timeoutMs, agentId: this.agentId, agentName: this.agentName }));
+          } catch (e) {
+            clearTimeout(timer);
+            this._wsPending.delete(id);
+            reject(new BridgeRpcError("CONNECTION_REFUSED", `无法通过 WS 发送请求（${e.message}）`, method));
+          }
+        });
+      }
+    }
     return new Promise((resolve, reject) => {
       const body = JSON.stringify({ method, params, timeoutMs });
       const req = http.request(
@@ -289,6 +399,7 @@ export class Rpc {
           port: this.port,
           path: "/rpc",
           method: "POST",
+          agent: this._agent,
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${this.token}`,
@@ -334,7 +445,7 @@ export class Rpc {
   /** host 的 /status 原样返回（无需 token）：版本、通道、扩展是否连接、停止状态、在途请求。 */
   status() {
     return new Promise((resolve, reject) => {
-      const req = http.get({ host: "127.0.0.1", port: this.port, path: "/status" }, (res) => {
+      const req = http.get({ host: "127.0.0.1", port: this.port, path: "/status", agent: this._agent }, (res) => {
         let d = "";
         res.on("data", (c) => (d += c));
         res.on("end", () => {
@@ -442,6 +553,11 @@ export class Rpc {
   /** 获取带 [e1] 持久化引用的紧凑页面快照。 */
   async snapshotCompact(tabId, opts = {}) {
     return this.call("page.snapshot", { tabId, mode: "compact", ...opts }, opts.timeoutMs || 20000);
+  }
+
+  /** 单往返批处理：在扩展内顺序执行同 tab 多步操作。 */
+  async batch(tabId, steps, opts = {}) {
+    return this.call("bridge.batch", { tabId, steps, stopOnError: opts.stopOnError !== false }, opts.timeoutMs || 30000);
   }
 
   /** 页面里执行一段函数体（可含 return），结果 JSON 往返后取回。 */

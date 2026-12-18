@@ -342,7 +342,7 @@ test("content.js: snapshot compact 模式分配稳定 ref、支持 @e1 点击并
     dispatchEvent: () => true,
     click: () => { s.window.location.href = "https://example.com/chat"; },
   });
-  s.document.querySelectorAll = (sel) => (sel === "*" ? [btn] : []);
+  s.document.querySelectorAll = (sel) => (sel === "*" || sel.includes("button") ? [btn] : []);
   s.document.querySelector = (sel) => (sel === "#apply-btn" ? btn : null);
 
   // 1. compact 快照生成 [e1] 且二次快照保持同一 ref

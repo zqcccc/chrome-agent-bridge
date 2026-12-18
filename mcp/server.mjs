@@ -24,11 +24,13 @@ const ERROR_HINTS = {
   TAB_UNHEALTHY: "该标签页连续失败已熔断：用 browser_open 换一个标签页。",
   PAGE_CONTEXT_TIMEOUT: "页面上下文失效（导航中或被冻结）：稍后重试，或 browser_rpc tabs.prepare。",
   TAB_LEASED: "标签页被另一个 Agent 占用：换一个标签页。",
+  ERROR_PAGE: "目标页处于浏览器错误页（网络失败 / DNS 错误 / 证书异常）：检查网络或 URL，不要原地重试。",
+  TAB_HIDDEN: "后台标签页不处理 CDP 鼠标/按键事件（仅 Chrome）：先调 browser_rpc page.ensureActive 再重试。",
   UNKNOWN_METHOD: "方法名不存在：browser_rpc 调 bridge.methods 查看清单。",
   CONNECTION_REFUSED: "连不上本地桥：确认 Chrome 在运行且扩展已启用。",
 };
 
-const rpc = new Rpc({ agentId: `mcp-${process.pid}`, agentName: process.env.AGENT_NAME || "MCP" });
+const rpc = new Rpc({ agentId: `mcp-${process.pid}`, agentName: process.env.AGENT_NAME || "MCP", transport: "ws" });
 const server = new McpServer({ name: "agent-browser-bridge", version: pkg.version });
 
 const text = (s) => ({ content: [{ type: "text", text: s }] });
@@ -69,12 +71,13 @@ tool(
       tabId: tabId.optional().describe("读取已打开的标签页"),
       maxLength: z.number().int().optional().describe("正文最大字符数，默认 20000"),
       keepOpen: z.boolean().optional().describe("保留本次新建的标签页以便后续操作，默认 false"),
+      blockResources: z.array(z.enum(["image", "media", "font", "stylesheet"])).optional().describe("屏蔽资源类型以加速纯文本读取，如 [\"image\",\"media\",\"font\"]（仅 Chrome）"),
     },
     annotations: READ_ONLY,
   },
-  async ({ url, tabId: id, maxLength, keepOpen }) => {
+  async ({ url, tabId: id, maxLength, keepOpen, blockResources }) => {
     if (!url && id === undefined) throw new BridgeRpcError("BAD_PARAMS", "url 与 tabId 至少给一个", "browser_read");
-    const r = await rpc.readPage({ url, tabId: id, maxLength, keepOpen, maxLinks: LINKS_IN_READ });
+    const r = await rpc.readPage({ url, tabId: id, maxLength, keepOpen, blockResources, maxLinks: LINKS_IN_READ });
     const out = [
       `# ${r.title || "(无标题)"}`,
       `${r.url}  tab=${r.tabId}${r.closed ? "（已关闭）" : ""}  正文 ${r.textLength} 字${r.truncated ? "（已截断）" : ""}`,
@@ -300,6 +303,22 @@ tool(
     annotations: { destructiveHint: true, openWorldHint: true },
   },
   async ({ tabId: id, files, selector }) => json(await rpc.uploadFile(id, selector, files))
+);
+
+tool(
+  "browser_batch",
+  {
+    title: "批量执行多步操作",
+    description: "在同一个标签页上按顺序批量执行多条 RPC（单次往返，复用调试会话与状态指示），减少多步工具调用开销。steps 每一项为 { method, params }，缺省 tabId 时自动填入顶层 tabId。",
+    inputSchema: {
+      tabId,
+      steps: z.array(z.object({ method: z.string(), params: z.record(z.string(), z.any()).optional() })).min(1).describe("顺序执行的 RPC 步骤，禁止嵌套 bridge.batch"),
+      stopOnError: z.boolean().optional().describe("任一步失败即停止，默认 true"),
+      timeoutMs: z.number().int().optional().describe("默认 30000"),
+    },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  },
+  async ({ tabId: id, steps, stopOnError, timeoutMs }) => json(await rpc.batch(id, steps, { stopOnError, timeoutMs: timeoutMs || 30000 }))
 );
 
 tool(

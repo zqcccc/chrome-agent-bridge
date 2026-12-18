@@ -22,6 +22,7 @@ HTTP 调用格式：`POST http://127.0.0.1:8778/rpc`
   | maxLinks | number | 30 | 最多返回链接数 |
   | keepOpen | boolean | false | 新建 tab 时是否保留不关（复用已有 tab 时永不关） |
   | waitMs | number | 0 | 就绪后额外等待毫秒数（重度异步渲染页面可用） |
+  | blockResources | string[] | - | 可选屏蔽资源类型（如 `["image", "media", "font"]`），仅 Chrome 生效 |
 
 - 返回示例：
 
@@ -188,6 +189,7 @@ HTTP 等价：`GET http://127.0.0.1:8778/errors?limit=20&tabId=<id>`（带 `Auth
 - `TAB_DISCARDED`：标签页被浏览器丢弃卸载，需 `tabs.activate` 唤醒重载。
 - `TAB_LEASED`：标签页已被其他并行 Agent 租用。多 Agent 协作用租约互斥：RPC `tabs.claim` / `tabs.release`（`{tabId, ttlMs}`）与 HTTP `POST /tabs/claim` 是同一份账本，`rpc.claimTab(tabId)` / `rpc.releaseTab(tabId)` 封装了后者且进程退出自动释放。
 - `TAB_GONE`：标签页已关闭（各入口统一报这个码），用 `tabs.resolve` 重新打开。
+- `ERROR_PAGE`：目标页处于浏览器错误页（网络失败 / DNS 错误 / 证书异常），检查 URL 或网络，不要原地重试。
 - `TAB_HIDDEN`：后台标签页不处理 CDP 鼠标 / 按键事件，`page.ensureActive` 后重试（见第 3 节）。
 - `UNKNOWN_METHOD`：方法名不存在，看 `error.details.suggestions`；方法名正确却报这个码说明扩展版本落后，对照 `CHANGELOG.md`。
 
@@ -207,3 +209,38 @@ await rpc.withSession(tabId, async () => {
   console.log("是否存在横向溢出:", hasHScroll);
 });
 ```
+
+## 10. 单往返批处理管线：`bridge.batch`
+
+当需要在同一个 tab 上连续执行多步操作（如滚动 + 点击 + 快照 + 求值）时，`bridge.batch` 可将多条 RPC 压缩为单次 HTTP + Native 往返，并在扩展内共享借用调试会话与单次指示器更新。
+
+- 参数：`{ tabId?: number, steps: Array<{ method: string, params?: object }>, stopOnError?: boolean }`
+  - `tabId`：默认合并到未显式指定 `tabId` 的步骤参数中。
+  - `steps`：顺序执行的 RPC 步骤清单（禁止嵌套 `bridge.batch`）。
+  - `stopOnError`：默认 `true`，任一步骤失败即停止后续步骤。
+- 返回结构：
+
+  ```json
+  {
+    "ok": true,
+    "completed": 2,
+    "total": 2,
+    "results": [
+      { "index": 0, "method": "page.click", "ok": true, "result": { "ok": true } },
+      { "index": 1, "method": "page.snapshot", "ok": true, "result": { "mode": "compact", "elementCount": 12 } }
+    ]
+  }
+  ```
+
+- 最小可用示例：
+
+  ```js
+  const res = await rpc.batch(tabId, [
+    { method: "page.click", params: { selector: "@e1" } },
+    { method: "page.snapshot", params: { mode: "compact" } },
+  ]);
+  ```
+
+- 命令行与 MCP 入口：
+  - CLI：`<bb> batch <tabId> '[{"method":"page.click","params":{"selector":"@e1"}},{"method":"page.snapshot"}]'`
+  - MCP：`browser_batch` 工具（参数 `{ tabId, steps, stopOnError?, timeoutMs? }`）

@@ -32,7 +32,7 @@ try {
   console.log("== 工具清单 ==");
   const { tools } = await client.listTools();
   const names = tools.map((x) => x.name);
-  t("包含核心工具", ["browser_read", "browser_open", "browser_snapshot", "browser_click", "browser_type", "browser_rpc"].every((n) => names.includes(n)), names.join(","));
+  t("包含核心工具", ["browser_read", "browser_open", "browser_snapshot", "browser_click", "browser_type", "browser_batch", "browser_rpc"].every((n) => names.includes(n)), names.join(","));
   t("工具带参数 schema", tools.find((x) => x.name === "browser_click").inputSchema.properties.target !== undefined);
 
   console.log("\n== 打开 / 读取 ==");
@@ -41,6 +41,8 @@ try {
   t("browser_open 返回 tabId", Number.isInteger(tabId), JSON.stringify(opened));
   const read = await call("browser_read", { tabId });
   t("browser_read 读到正文", !read.isError && /MCP 测试页/.test(txt(read)), txt(read).slice(0, 120));
+  const readFast = await call("browser_read", { tabId, blockResources: ["image", "font"] });
+  t("browser_read 支持 blockResources", !readFast.isError && /MCP 测试页/.test(txt(readFast)), txt(readFast).slice(0, 120));
 
   console.log("\n== 快照 → 按编号输入与点击 ==");
   const snap = txt(await call("browser_snapshot", { tabId }));
@@ -54,6 +56,21 @@ try {
   // 不用 document.title 判定：指示器会改写标题（「● [Agent] 接管中 | 原标题」）
   const clickedVal = JSON.parse(txt(await call("browser_eval", { tabId, expression: "document.body.dataset.clicked || ''" })));
   t("点击生效（按钮读到了输入值）", clickedVal === "bridge", clickedVal);
+
+  console.log("\n== 批处理 ==");
+  const batchRes = await call("browser_batch", {
+    tabId,
+    steps: [
+      { method: "page.info" },
+      { method: "page.evalCdp", params: { expression: "1+1" } },
+    ],
+  });
+  const batchJson = !batchRes.isError ? JSON.parse(txt(batchRes)) : null;
+  t(
+    "browser_batch 顺序执行多步",
+    !!batchJson && batchJson.completed === 2 && batchJson.results?.[1]?.result?.result === 2,
+    txt(batchRes).slice(0, 160)
+  );
 
   console.log("\n== 截图 ==");
   const shot = await call("browser_screenshot", { tabId });

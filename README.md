@@ -157,6 +157,8 @@ await rpc.withPage("https://example.com", async (tabId) => {
 
 ### Firefox
 
+> ⚠️ **Firefox 版不推荐日常使用，容易被风控识别。** Firefox 必须以 Remote Agent 模式运行，期间所有网页（包括你自己浏览的页面）读到的 `navigator.webdriver` 都是 `true`，地址栏一直显示条纹背景和机器人图标，桥无法隐藏。小红书、BOSS 直聘、知乎等有风控的站点请用 Chrome。痕迹清单见 [`firefox/SKILL.md`](skills/agent-browser-bridge/firefox/SKILL.md)「使用痕迹」。
+
 同一套 RPC 也能操作 Firefox（host 端口 8779）。安装见 [`skills/agent-browser-bridge/INSTALL.md`](skills/agent-browser-bridge/INSTALL.md)「Firefox」一节；之后 AI 侧只需设 `BRIDGE_BROWSER=firefox`：
 
 ```bash
@@ -164,8 +166,6 @@ bash relay/install-host.sh --browser firefox   # 注册一次
 node relay/firefox-launch.js                   # 每次打开 Firefox 都用它（以 Remote Agent 模式启动并装上扩展）
 BRIDGE_BROWSER=firefox node skills/agent-browser-bridge/scripts/bb.mjs tabs
 ```
-
-注意：Firefox 以 Remote Agent 模式运行期间，地址栏会一直显示条纹背景和机器人图标，所有网页读到的 `navigator.webdriver` 都是 `true`，风控严格的站点建议用 Chrome。详见 [`firefox/SKILL.md`](skills/agent-browser-bridge/firefox/SKILL.md)「使用痕迹」。
 
 完整的 RPC 清单、错误码、多 Agent 并行与 Tab 租约、CDP 直通等，见 [docs/AI-INTEGRATION.md](docs/AI-INTEGRATION.md) 和 [`skills/agent-browser-bridge/SKILL.md`](skills/agent-browser-bridge/SKILL.md)。
 

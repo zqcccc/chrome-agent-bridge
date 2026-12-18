@@ -28,6 +28,15 @@ const METHODS = {
     params: { tabId: "number — 只看该 tab，可选", limit: "number — 返回条数，默认 20" },
     host: true,
   },
+  "bridge.batch": {
+    desc: "单次 RPC 在扩展内顺序执行同 tab 多步操作，共享借用调试会话与单次指示器更新",
+    params: {
+      tabId: "number — 默认作用于每个未指定 tabId 的步骤",
+      steps: "Array<{ method: string, params?: object }> — 顺序执行的 RPC 步骤清单",
+      stopOnError: "boolean — 某步失败时是否立即中止，默认 true",
+    },
+    required: ["steps"],
+  },
   "extension.reload": {
     desc: "扩展自重载（先回响应再重载，该次响应可能丢失，属正常）",
     params: { delayMs: "number — 延迟毫秒，默认 300" },
@@ -147,6 +156,7 @@ const METHODS = {
       maxLinks: "number — 默认 30",
       keepOpen: "boolean — 保留新建的 tab，默认 false",
       waitMs: "number — 就绪后额外等待，上限 10000",
+      blockResources: "string[] — 可选屏蔽资源类型（如 image/media/font），仅 Chrome 生效",
       timeoutMs: "number — 默认 45000",
     },
   },

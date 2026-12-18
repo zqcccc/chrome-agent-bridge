@@ -15,19 +15,19 @@ description: agent-browser-bridge 的子技能——网页版 ChatGPT（chatgpt.
 
 实测（2026-09-10）：chatgpt.com 的 `script-src` 不含 `'unsafe-eval'`，任何**字符串求值**都会被拦——`page.evaluate` 报 `EVAL_ERROR`（MAIN 世界与 `world:"ISOLATED"` 隔离世界**均被拦**，Chrome 83+ 内容脚本也受页面 CSP 约束）。
 
-**因此本专项内所有页面内 JS 一律走 CDP：**
+**因此本专项内所有页面内 JS 一律走 CDP（`page.evalCdp`）：**
 
-```
-# 一键求值（自包含脚本，等价于 page.evaluate 但绕过 CSP）
-BRIDGE_TOKEN=$(cat ~/.chrome-agent-bridge/token) node <skill 目录>/scripts/cdp-eval.mjs <tabId> "<JS 表达式>"
-# 表达式返回 Promise 时加 --awaitPromise；要原样 JSON 输出加 --json
+```bash
+# 命令行一键求值（默认支持 Promise 与主世界访问，绕过 CSP）
+<bb> eval <tabId> "<JS 表达式>"
+# 多步脚本中直接使用 scripts/lib/bridge.mjs 的 rpc.ev(tabId, expr, { awaitPromise: true })
 ```
 
-`cdp-eval.mjs` 内部：`session.attach` → `Runtime.evaluate { returnByValue:true, awaitPromise }` → `session.detach`。CDP 走 DevTools 协议，**不受页面 CSP 约束**；且运行在页面主世界，可访问 window/document。
+`page.evalCdp` 在扩展内借用短租约 CDP 会话执行 `Runtime.evaluate` 并自动归还，**不受页面 CSP 约束**；且运行在页面主世界，可访问 window/document。
 
 **可用（不走 eval）的 RPC**：`page.type` / `page.click` / `page.press` / `page.scroll` / `page.waitForSelector` / `page.waitForUrl` / `page.waitForReady` / `page.waitLoad` / `page.snapshot` / `page.inspect` / `page.screenshot` / `tabs.*` / `session.*`。**不可用**：`page.evaluate`、`page.waitFor`（带 expression 时）。
 
-> **禁止自己写 ChatGPT 自动化脚本（强制）**：优先直接用 `scripts/chatgpt-ask.mjs`（一键提问读回复，已处理生成完成判定、图片轮读取、临时图片 URL 页面内 fetch）与 `scripts/cdp-eval.mjs`（CDP 求值）。自己写脚本最容易犯的错就是在这里用 `page.evaluate`——被 CSP 拦成 `EVAL_ERROR` 后误判为「选择器/表达式写错」而反复重试，既浪费轮次又可能触发网页端风控。需求不匹配时**先改参数**（`--new` / `--model` / `--timeout` / `--json`）；确实缺功能才自己写，且必须**以 `scripts/chatgpt-ask.mjs` 为模板复制改写**（继承其 CDP 求值路径与完成判定），并在交付说明里注明改写来源。禁止从零手写、禁止在本站用 `page.evaluate`。
+> **禁止自己写 ChatGPT 自动化脚本（强制）**：优先直接用 `scripts/chatgpt-ask.mjs`（一键提问读回复，已处理生成完成判定、图片轮读取、临时图片 URL 页面内 fetch）与 `<bb> eval` / `rpc.ev()`（CDP 求值）。自己写脚本最容易犯的错就是在这里用 `page.evaluate`——被 CSP 拦成 `EVAL_ERROR` 后误判为「选择器/表达式写错」而反复重试，既浪费轮次又可能触发网页端风控。需求不匹配时**先改参数**（`--new` / `--model` / `--timeout` / `--json`）；确实缺功能才自己写，且必须**以 `scripts/chatgpt-ask.mjs` 为模板复制改写**（继承其 CDP 求值路径与完成判定），并在交付说明里注明改写来源。禁止从零手写、禁止在本站用 `page.evaluate`。
 
 ## 一键提问（推荐入口 / 默认入口）
 
@@ -103,7 +103,7 @@ const READ_EXPR = `(() => {
 ## 模型选择与额度（用户关注点，UI 变化频繁，先探查再操作）
 
 - 当前模型/计划：`page.inspect { focus: "overview" }` 看主区顶部；账号为免费/过期 Plus 时会出现「Rejoin Plus」按钮，`quotaHint` 只是尽力抓取，不作为硬依赖。
-- 模型选择器入口随版本变化：历史版本是 composer 顶部模型名按钮（如 `GPT-5`）+ 弹层 `[role="option"]`；当前版本顶部有 `Chat` / `Work` 等 tab（模型即 tab 绑定），消息区有 `aria-label="Switch model"` 按钮。**做法：先用 `page.inspect`/`cdp-eval` 找到含模型名或 `Switch model` 的可见按钮，点击后再在 `[role="option"]/[role="menuitem"]` 中找同名项**。
+- 模型选择器入口随版本变化：历史版本是 composer 顶部模型名按钮（如 `GPT-5`）+ 弹层 `[role="option"]`；当前版本顶部有 `Chat` / `Work` 等 tab（模型即 tab 绑定），消息区有 `aria-label="Switch model"` 按钮。**做法：先用 `page.inspect`/`<bb> eval` 找到含模型名或 `Switch model` 的可见按钮，点击后再在 `[role="option"]/[role="menuitem"]` 中找同名项**。
 - `chatgpt-ask.mjs --model "<名>"` 内置了上述尽力选择逻辑；找不到会置 `modelApplied:false` 继续提问，不阻塞。
 - 额度：网页端按「单端/浏览器」计算（与 API 额度分离）。额度显示通常在模型选择弹层/设置页，不在 DOM 常驻文本里；脚本的 `quotaHint` 为尽力抓取。**遇到额度用尽弹窗/升级引导 → 立即停止并告知用户，不要重试**。
 
@@ -115,7 +115,7 @@ const READ_EXPR = `(() => {
 
 ## 行为约束与踩坑清单（实测 2026-09-10）
 
-1. **CSP**：本专项一切 JS 求值走 `cdp-eval.mjs`（CDP），不走 `page.evaluate`；写新脚本时不要引入字符串 eval。
+1. **CSP**：本专项一切 JS 求值走 `page.evalCdp`（`<bb> eval` / `rpc.ev()`），不走 `page.evaluate`；写新脚本时不要引入字符串 eval。
 2. **登录墙/额度墙**：出现登录页、`Rejoin Plus` 弹窗、额度提示 → 停下让用户处理，禁止绕过。
 3. **生图不可用提示**：实测遇到回复文本为 `It looks like image creation is temporarily unavailable...`——生图额度/服务暂时不可用（如当日额度用尽）。此时按文本回复正常返回即可，**不要自动重试生图**；告知用户后等待额度恢复/升级。
 4. **发送前先验证输入**：`page.type` 后读 `#prompt-textarea` 的 `innerText` 确认文本已进入，再等 `send-button` 可用后点击；不要盲点。

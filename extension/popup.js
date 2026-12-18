@@ -81,7 +81,7 @@
       if (!tabId) return showErr("没有活动标签页");
       const res = await chrome.runtime.sendMessage({
         type: "bridge.action",
-        action: "screenshot",
+        action: "page.screenshot",
         args: { tabId, format: "png", captureBeyondViewport: false },
       });
       if (!res.ok) return showErr(res.error.message);

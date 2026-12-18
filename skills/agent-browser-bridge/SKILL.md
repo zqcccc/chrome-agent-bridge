@@ -7,7 +7,12 @@ description: 用真实 Chrome 打开、读取、操作任意网页——**拿到
 
 架构：Chrome 扩展（MV3）↔ 本地桥 host（`127.0.0.1:8778`）↔ Agent 客户端（HTTP/WS JSON-RPC）。驱动用户日常 Chrome（真实登录态、真实指纹、真实环境）。
 
-**也支持 Firefox**：同一套 RPC 方法、参数、返回结构与错误码，host 端口为 `8779`。设环境变量 `BRIDGE_BROWSER=firefox`（或 `BRIDGE_PORT=8779`）后，`scripts/` 下全部入口都连 Firefox；不设时连 Chrome。前置条件与差异见 `firefox/SKILL.md`。
+**也支持 Firefox，但默认不用**：同一套 RPC 方法、参数、返回结构与错误码，host 端口为 `8779`。设环境变量 `BRIDGE_BROWSER=firefox`（或 `BRIDGE_PORT=8779`）后，`scripts/` 下全部入口都连 Firefox；不设时连 Chrome。前置条件与差异见 `firefox/SKILL.md`。
+
+> ⚠️ **Firefox 版容易被风控识别**：Firefox 必须以 Remote Agent 模式启动，期间该进程内**所有网页**读到的 `navigator.webdriver` 都是 `true`（桥没在操作时也是），这是最常见的自动化检测项，桥无法隐藏。因此：
+> - 只在用户明确要求 Firefox 时使用；用户没指定浏览器时一律用 Chrome。
+> - 有风控的站点（小红书、BOSS 直聘、知乎、大众点评、公众号后台、网银、电商下单等）不用 Firefox；用户坚持时先说明上述痕迹与封号风险，得到确认再操作。
+> - Firefox 上出现验证码、滑块、登录失效、请求被拒时，先归因于 `navigator.webdriver`，停止操作并建议改用 Chrome，不要重试。
 
 ## 路径约定
 
@@ -48,12 +53,12 @@ claude mcp add agent-browser-bridge -- node <chrome-agent-bridge 仓库根>/mcp/
 | --- | --- | --- |
 | **小红书 xiaohongshu.com**（搜笔记、抓正文、**全量评论含楼中楼二级回复**、搜用户、用户主页、问点点 AI） | `xhs/SKILL.md` | `extract-xhs-comments.mjs`、`xhs-search-inpage.mjs`、`xhs-note-full.mjs`、`xhs-search-user.mjs`、`xhs-user-notes.mjs`、`xhs-ask-diandian.mjs`、`xhs-dismiss-softblock.mjs` |
 | **BOSS 直聘 zhipin.com**（搜职位、筛选、读 JD、打招呼投递） | `boss/SKILL.md` | `boss-send-chat.mjs`、`boss-batch-apply.mjs`、`boss-verify-helpers.mjs` |
-| **ChatGPT chatgpt.com**（网页端提问、读回复、选模型、生图；严格 CSP 禁 `page.evaluate`） | `chatgpt/SKILL.md` | `chatgpt-ask.mjs`、`cdp-eval.mjs` |
-| **NotebookLM**（新建笔记本、上传来源、提问、Studio 产物） | `notebooklm/SKILL.md` | `notebooklm/upload.mjs`、`notebooklm/ask.mjs`、`notebooklm/scripts/*.mjs`、`scripts/cdp-upload.mjs` |
+| **ChatGPT chatgpt.com**（网页端提问、读回复、选模型、生图；严格 CSP 禁 `page.evaluate`） | `chatgpt/SKILL.md` | `chatgpt-ask.mjs`（CSP 求值用 `<bb> eval` / `rpc.ev()`） |
+| **NotebookLM**（新建笔记本、上传来源、提问、Studio 产物） | `notebooklm/SKILL.md` | `notebooklm/upload.mjs`、`notebooklm/ask.mjs`、`notebooklm/scripts/*.mjs`（上传用 `<bb> upload` / `rpc.uploadFile()`） |
 | **LinkedIn linkedin.com**（读档案、改 Headline/About、增删改经历与项目、中英双语档案） | `linkedin/SKILL.md` | `linkedin/scripts/linkedin-read.mjs`、`linkedin/scripts/linkedin-edit.mjs`、`linkedin/scripts/lib/linkedin.mjs` |
 | **脉脉 maimai.cn**（捞远程招聘帖当信源：动态/职言搜索、帖子详情、微信邮箱提取；桌面网页无求职者职位库） | `maimai/SKILL.md` | 无现成脚本：按 `maimai/SKILL.md` 配方用 `scripts/lib/bridge.mjs` 实现 |
 | **Cloudflare 挑战页 / 人机验证**（`Just a moment...`、Turnstile、`/cdn-cgi/challenge-platform/`） | `captcha/SKILL.md` | `captcha/scripts/cf-wait.mjs` |
-| **任何站点：页面异常 / 结构陌生 / 交付前验证** | `debug/SKILL.md` | 内置 `page.inspect` / `page.record` RPC；兜底 `browser-debug.mjs` |
+| **任何站点：页面异常 / 结构陌生 / 交付前验证** | `debug/SKILL.md` | 内置 `page.inspect` / `page.record` RPC（命令行 `<bb> inspect` / `<bb> record`） |
 | **在 Firefox 里操作**（`BRIDGE_BROWSER=firefox`、`BIDI_UNAVAILABLE`、`CDP_UNSUPPORTED`） | `firefox/SKILL.md` | 同上全部脚本（设 `BRIDGE_BROWSER=firefox`） |
 
 ### 2. 开工体检：`scripts/preflight.mjs`
@@ -74,11 +79,13 @@ TAB=$(node <skill 目录>/scripts/preflight.mjs --pick github)  # 直接拿匹�
 
 ```js
 import { Rpc } from "<skill 目录>/scripts/lib/bridge.mjs";
-const rpc = new Rpc({ agentName: "MyTask" });
+// 长驻或多步流程可加 transport: "ws" 复用持久全双工通道，并支持 rpc.onStopEvent()
+const rpc = new Rpc({ agentName: "MyTask", transport: "ws" });
 await rpc.preflight();
 
 // 读网页：自动打开/复用后台 tab、处理后台未渲染、提取正文与链接、关闭本次新建的 tab
-const page = await rpc.readPage("https://example.com/pricing");
+// 纯文本读取可传 blockResources: ["image", "media", "font"] 屏蔽静态资源加速（仅 Chrome）
+const page = await rpc.readPage("https://example.com/pricing", { blockResources: ["image", "media", "font"] });
 if (page.blocker) throw new Error(`页面受阻: ${JSON.stringify(page.blocker)}`);
 
 // 多步交互：选 tab + 等就绪 + 验可注入；结束自动关掉本次新建的 tab
@@ -88,6 +95,11 @@ await rpc.withPage("https://example.com/", async (tabId) => {
   if (!t.verified) throw new Error(`输入未生效: ${t.value}`);
   const c = await rpc.clickReal(tabId, "@e2");            // 真实鼠标点击；后台 tab 自动临时激活
   console.log(c.delta);                                   // { urlChanged, modalOpened, mutationCount, ... }
+  // 同 tab 多步操作可走单往返批处理：扩展内共享借用调试会话与单次指示器更新
+  await rpc.batch(tabId, [
+    { method: "page.scroll", params: { direction: "down" } },
+    { method: "page.snapshot", params: { mode: "compact" } },
+  ]);
   const title = await rpc.ev(tabId, "document.title");    // CDP 求值，不受页面 CSP 限制
 });
 ```
@@ -100,6 +112,20 @@ await rpc.withPage("https://example.com/", async (tabId) => {
 2. **不处理 CDP 鼠标与按键事件（仅 Chrome；Firefox 经 BiDi 派发不受影响）**：`page.clickReal` 与带 `pressEnter` 的 `page.typeReal` 报 `TAB_HIDDEN`。`rpc.clickReal` / `rpc.typeReal` 与 MCP 工具会自动 `ensureActive` 后重试；裸 RPC 调用方需自己处理。
 
 `page.ensureActive` 只切标签页、不聚焦窗口，空闲 20s 后自动把活动页还给用户。
+
+### 5. 静默跑多步：`scripts/silent-run.mjs`
+
+把「后台优先 → DOM 优先 → 必要时才借前台」固化成一条命令，结尾给出「这次打扰了用户几次」的账单。默认 `--fg-budget 0`（严格静默：需要前台的步骤直接跳过，退出码 4），且**默认永远新开后台 tab、绝不复用用户的页面**。
+
+```bash
+node <skill 目录>/scripts/silent-run.mjs https://example.com/ --steps "read; snap"
+node <skill 目录>/scripts/silent-run.mjs https://example.com/ --steps "load:down; load:down" --fg-budget 2
+node <skill 目录>/scripts/silent-run.mjs <tabId> --steps "snap; click:@e3; shot:/tmp/a.png"
+```
+
+步骤：`read` / `snap` / `click:<sel>` / `type:<sel>=<text>` / `real-click` / `real-type` / `eval:<js>` / `scroll:<dir>` / `load:<dir>` / `shot:<path>` / `inspect` / `wait:<ms>`。账单同时报显式借前台次数与 `page.read` 内部自唤醒次数——两者任一非零就不算全程静默。
+
+> 实测对照（Chrome）：同一页用 `type` 输入，页面自己的 `visibilitychange` 日志为空；换成 `real-type` 立刻记到一条 `visible`。这就是「静默」与「借前台」的硬边界。
 
 ---
 
@@ -139,5 +165,5 @@ await rpc.withPage("https://example.com/", async (tabId) => {
 
 - 本地桥仅监听 `127.0.0.1`，强制要求长度 ≥ 16 的随机 Bearer token（`~/.chrome-agent-bridge/token`，`0600` 权限；读取失败 fail-closed 拒绝启动）。
 - 快照与增量状态对 `password`、`hidden`、信用卡及验证码输入值自动脱敏为 `[value redacted]`。
-- 使用痕迹：操作中的页面标题会加上 `● [<agentName>] 接管中 |` 前缀，`<html>` 下有指示器节点（`#agent-bridge-*`），页面脚本都能读到。Firefox 另有整个浏览器生效的痕迹（地址栏远程控制样式、`navigator.webdriver === true`），见 `firefox/SKILL.md`「使用痕迹」。
+- 使用痕迹：指示器采用**按需顶层注入**——未被 Agent 操作的普通标签页和 iframe **零注入**；仅在 Agent 实际操作的标签页标题加上 `● [<agentName>] 接管中 |` 前缀并在 `<html>` 插入指示器节点（`#agent-bridge-*`），页面脚本都能读到。Firefox 另有整个浏览器生效的痕迹（地址栏远程控制样式、`navigator.webdriver === true`），见 `firefox/SKILL.md`「使用痕迹」。
 - 执行投递、发消息、修改公开档案、下单等对外或不可逆动作前，必须先经用户确认（或先跑 `--dry-run`）。

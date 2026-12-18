@@ -75,33 +75,45 @@ function decodeFrame(buf, opts = {}) {
     offset += 4;
   }
   if (buf.length < offset + len) return { need: offset + len - buf.length };
-  let payload = buf.slice(offset, offset + len);
+  let payload = buf.subarray(offset, offset + len);
   if (masked && maskKey) {
-    const unmasked = Buffer.alloc(len);
-    for (let i = 0; i < len; i++) unmasked[i] = payload[i] ^ maskKey[i & 3];
+    const unmasked = Buffer.allocUnsafe(len);
+    const k0 = maskKey[0], k1 = maskKey[1], k2 = maskKey[2], k3 = maskKey[3];
+    const mask32 = ((k0 | (k1 << 8) | (k2 << 16) | (k3 << 24)) >>> 0);
+    let i = 0;
+    const alignedEnd = len & ~3;
+    while (i < alignedEnd) {
+      unmasked.writeUInt32LE((payload.readUInt32LE(i) ^ mask32) >>> 0, i);
+      i += 4;
+    }
+    while (i < len) {
+      unmasked[i] = payload[i] ^ maskKey[i & 3];
+      i++;
+    }
     payload = unmasked;
   }
   return { fin, opcode, masked, payload, consumed: offset + len };
 }
 
-function encodeFrame(opcode, payload) {
-  const data = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, "utf8");
-  const len = data.length;
-  let header;
-  if (len < 126) {
-    header = Buffer.from([0x80 | opcode, len]);
-  } else if (len < 65536) {
-    header = Buffer.alloc(4);
+function encodeHeader(opcode, len) {
+  if (len < 126) return Buffer.from([0x80 | opcode, len]);
+  if (len < 65536) {
+    const header = Buffer.allocUnsafe(4);
     header[0] = 0x80 | opcode;
     header[1] = 126;
     header.writeUInt16BE(len, 2);
-  } else {
-    header = Buffer.alloc(10);
-    header[0] = 0x80 | opcode;
-    header[1] = 127;
-    header.writeBigUInt64BE(BigInt(len), 2);
+    return header;
   }
-  return Buffer.concat([header, data]);
+  const header = Buffer.allocUnsafe(10);
+  header[0] = 0x80 | opcode;
+  header[1] = 127;
+  header.writeBigUInt64BE(BigInt(len), 2);
+  return header;
+}
+
+function encodeFrame(opcode, payload) {
+  const data = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, "utf8");
+  return Buffer.concat([encodeHeader(opcode, data.length), data]);
 }
 
 /** 构造 close 帧：2 字节大端状态码 + 可选原因（UTF-8，≤123 字节）。 */
@@ -118,6 +130,8 @@ class WSConnection extends EventEmitter {
     super();
     this.socket = socket;
     this.buffer = Buffer.alloc(0);
+    this._chunks = [];
+    this._chunkBytes = 0;
     this.closed = false;
     this._closeEmitted = false;
     // 分片组装状态：{ opcode, chunks, size, count }
@@ -146,6 +160,8 @@ class WSConnection extends EventEmitter {
     this.closed = true;
     this._frag = null;
     this.buffer = Buffer.alloc(0);
+    this._chunks = [];
+    this._chunkBytes = 0;
     try { this.socket.destroy(); } catch (e) { /* noop */ }
     if (!this._closeEmitted) {
       this._closeEmitted = true;
@@ -154,19 +170,43 @@ class WSConnection extends EventEmitter {
   }
 
   _onData(chunk) {
-    if (this.closed) return;
-    this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
+    if (this.closed || !chunk || !chunk.length) return;
+    this._chunks.push(chunk);
+    this._chunkBytes += chunk.length;
+    const buf = this._chunks.length === 1 ? this._chunks[0] : Buffer.concat(this._chunks, this._chunkBytes);
+    this.buffer = buf;
+    let offset = 0;
     for (;;) {
-      const frame = decodeFrame(this.buffer, { maxMessageBytes: this.maxMessageBytes });
+      const view = offset === 0 ? buf : buf.subarray(offset);
+      const frame = decodeFrame(view, { maxMessageBytes: this.maxMessageBytes });
       if (frame.need !== undefined) {
-        // 帧头都没凑齐时也可能已经在攒一个超大的分片消息：这里兜一层总缓冲上限
-        if (this.buffer.length > this.maxMessageBytes + 14) return this._protocolError(CLOSE_TOO_BIG, "inbound buffer overflow");
+        const remaining = buf.length - offset;
+        if (remaining > this.maxMessageBytes + 14) return this._protocolError(CLOSE_TOO_BIG, "inbound buffer overflow");
+        if (remaining === 0) {
+          this.buffer = Buffer.alloc(0);
+          this._chunks = [];
+          this._chunkBytes = 0;
+        } else if (offset > 0) {
+          const rest = buf.subarray(offset);
+          this.buffer = rest;
+          this._chunks = [rest];
+          this._chunkBytes = rest.length;
+        } else {
+          this._chunks = [buf];
+          this._chunkBytes = buf.length;
+        }
         return;
       }
       if (frame.error) return this._protocolError(frame.error.code, frame.error.reason);
-      this.buffer = this.buffer.slice(frame.consumed);
+      offset += frame.consumed;
       this._handleFrame(frame);
       if (this.closed) return;
+      if (offset >= buf.length) {
+        this.buffer = Buffer.alloc(0);
+        this._chunks = [];
+        this._chunkBytes = 0;
+        return;
+      }
     }
   }
 
@@ -222,7 +262,7 @@ class WSConnection extends EventEmitter {
       }
       case OPCODE.PING:
         // 控制帧可以插在分片中间：这里只回 pong，不动 _frag
-        this._write(encodeFrame(OPCODE.PONG, frame.payload));
+        this._writeFrame(OPCODE.PONG, frame.payload);
         break;
       case OPCODE.PONG:
         this.emit("pong", frame.payload);
@@ -256,11 +296,14 @@ class WSConnection extends EventEmitter {
    * 带背压记账的写入。返回 false 表示连接已被判定为不可用/慢消费者。
    * 原实现忽略 write() 的返回值，慢连接会把待发送字节无限堆在 host 内存里。
    */
-  _write(data, cb) {
+  _writeFrame(opcode, payload) {
     if (this.closed) return false;
     const sock = this.socket;
     if (!sock || sock.destroyed || !sock.writable) { this._finish(); return false; }
-    this._buffered += data.length;
+    const data = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, "utf8");
+    const header = encodeHeader(opcode, data.length);
+    const total = header.length + data.length;
+    this._buffered += total;
     if (this._buffered > this.maxBufferedBytes) {
       // 慢消费者：不无限缓冲，直接断开（1013 = Try Again Later）。断开是可见事实，
       // 比静默丢消息或吃光内存都诚实。
@@ -270,25 +313,34 @@ class WSConnection extends EventEmitter {
       return false;
     }
     try {
-      sock.write(data, (err) => {
-        this._buffered -= data.length;
-        if (this._buffered < 0) this._buffered = 0;
-        if (err) this._finish();
-      });
+      if (data.length === 0) {
+        sock.write(header, (err) => {
+          this._buffered = Math.max(0, this._buffered - total);
+          if (err) this._finish();
+        });
+      } else {
+        if (typeof sock.cork === "function") sock.cork();
+        sock.write(header);
+        sock.write(data, (err) => {
+          this._buffered = Math.max(0, this._buffered - total);
+          if (err) this._finish();
+        });
+        if (typeof sock.uncork === "function") sock.uncork();
+      }
       return true;
     } catch (e) {
-      this._buffered -= data.length;
+      this._buffered = Math.max(0, this._buffered - total);
       this._finish();
       return false;
     }
   }
 
   sendText(text) {
-    return this._write(encodeFrame(OPCODE.TEXT, text));
+    return this._writeFrame(OPCODE.TEXT, text);
   }
 
   sendBinary(buf) {
-    return this._write(encodeFrame(OPCODE.BINARY, buf));
+    return this._writeFrame(OPCODE.BINARY, buf);
   }
 
   sendJson(obj) {

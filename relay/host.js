@@ -71,9 +71,22 @@ const PORT = (() => {
 const BIDI_PORT = Number(argValue("--bidi-port") || process.env.AGENT_BRIDGE_BIDI_PORT || 9222);
 const cdpBridge = BROWSER === "firefox" ? new CdpOverBidi({ port: BIDI_PORT }) : null;
 
-// ---------- 日志（含 5MB 自动轮转） ----------
+// ---------- 日志（异步批量缓冲 + 5MB 自动轮转） ----------
 const LOG_MAX_BYTES = 5 * 1024 * 1024;
+const LOG_FLUSH_INTERVAL_MS = 50;
+const LOG_FLUSH_BYTES = 16384;
 let logWriteCount = 0;
+let logDirReady = false;
+let logBuffer = [];
+let logBufferedBytes = 0;
+let logFlushTimer = null;
+let logFlushing = false;
+
+function ensureLogDirSync() {
+  if (logDirReady) return;
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  logDirReady = true;
+}
 
 function maybeRotateLog() {
   try {
@@ -85,7 +98,7 @@ function maybeRotateLog() {
     const buf = Buffer.alloc(keepSize);
     const bytesRead = fs.readSync(fd, buf, 0, keepSize, Math.max(0, st.size - keepSize));
     fs.closeSync(fd);
-    const tailText = buf.slice(0, bytesRead).toString("utf8");
+    const tailText = buf.subarray(0, bytesRead).toString("utf8");
     const firstNewline = tailText.indexOf("\n");
     const cleanTail = firstNewline >= 0 ? tailText.slice(firstNewline + 1) : tailText;
     try { fs.renameSync(LOG_FILE, LOG_FILE + ".1"); } catch (e) { /* noop */ }
@@ -93,13 +106,58 @@ function maybeRotateLog() {
   } catch (e) { /* noop */ }
 }
 
+function drainLogChunk() {
+  if (!logBuffer.length) return "";
+  const chunk = logBuffer.join("");
+  logBuffer = [];
+  logBufferedBytes = 0;
+  return chunk;
+}
+
+function flushLogsAsync() {
+  if (logFlushTimer) { clearTimeout(logFlushTimer); logFlushTimer = null; }
+  if (logFlushing || !logBuffer.length) return;
+  logFlushing = true;
+  const chunk = drainLogChunk();
+  try {
+    ensureLogDirSync();
+    if (logWriteCount++ % 200 === 0) maybeRotateLog();
+    fs.appendFile(LOG_FILE, chunk, () => {
+      logFlushing = false;
+      if (logBuffer.length) scheduleLogFlush();
+    });
+  } catch (e) {
+    logFlushing = false;
+  }
+}
+
+function flushLogsSync() {
+  if (logFlushTimer) { clearTimeout(logFlushTimer); logFlushTimer = null; }
+  if (!logBuffer.length) return;
+  const chunk = drainLogChunk();
+  try {
+    ensureLogDirSync();
+    if (logWriteCount++ % 200 === 0) maybeRotateLog();
+    fs.appendFileSync(LOG_FILE, chunk);
+  } catch (e) { /* noop */ }
+}
+
+function scheduleLogFlush() {
+  if (logFlushTimer) return;
+  logFlushTimer = setTimeout(flushLogsAsync, LOG_FLUSH_INTERVAL_MS);
+  if (logFlushTimer.unref) logFlushTimer.unref();
+}
+
 function log(...parts) {
   const line = `[${new Date().toISOString()}] ${parts.join(" ")}`;
-  try {
-    fs.mkdirSync(STATE_DIR, { recursive: true });
-    if (logWriteCount++ % 200 === 0) maybeRotateLog();
-    fs.appendFileSync(LOG_FILE, line + "\n");
-  } catch (e) { /* noop */ }
+  const entry = line + "\n";
+  logBuffer.push(entry);
+  logBufferedBytes += entry.length;
+  if (logBufferedBytes >= LOG_FLUSH_BYTES) {
+    flushLogsAsync();
+  } else {
+    scheduleLogFlush();
+  }
   if (STANDALONE) console.log(line);
 }
 
@@ -247,6 +305,7 @@ let agentWss = [];       // Agent 的 ws 订阅连接
 const agents = new Map();
 const tabLeases = new Map();
 const DEFAULT_LEASE_MS = 120000;
+const AGENT_TTL_MS = 3600000;
 function touchAgent(agentId, name = "agent") {
   if (!agentId) return;
   const old = agents.get(agentId);
@@ -255,6 +314,12 @@ function touchAgent(agentId, name = "agent") {
 function cleanupLeases() {
   const now = Date.now();
   for (const [tabId, lease] of tabLeases) if (lease.expiresAt <= now) tabLeases.delete(tabId);
+  const activeWsAgents = new Set(agentWss.filter((w) => !w.closed && w.agentId).map((w) => w.agentId));
+  for (const [agentId, info] of agents) {
+    if (!activeWsAgents.has(agentId) && now - (info.lastSeen || 0) > AGENT_TTL_MS) {
+      agents.delete(agentId);
+    }
+  }
 }
 function checkLease(tabId, agentId) {
   cleanupLeases();
@@ -306,20 +371,36 @@ function tabIdOf(method, params) {
   return null;
 }
 function isSerialMethod(method) {
+  if (method === "bridge.batch") return true;
+  if (method === "page.restoreActive") return false;
   return typeof method === "string" &&
-    (method.startsWith("page.") || method.startsWith("session.") ||
-     ["tabs.get", "tabs.activate", "tabs.prepare", "tabs.close", "tabs.reload"].includes(method));
+    (method.startsWith("page.") ||
+     method === "session.attach" || method === "session.send" ||
+     ["tabs.activate", "tabs.prepare", "tabs.reload"].includes(method));
 }
 
 function nativeReady() { return !!(nativePort && nativePort.ready); }
 function extReady() { return nativeReady() || !!(extWs && !extWs.closed); }
+const extReadyWaiters = new Set();
+function notifyExtReady() {
+  if (!extReadyWaiters.size) return;
+  for (const fn of [...extReadyWaiters]) {
+    extReadyWaiters.delete(fn);
+    try { fn(true); } catch (e) { /* noop */ }
+  }
+}
 
 // 扩展自报的版本（native hello 与 WS hello 都会带）。
 // 正常情况下应与 VERSION 一致；不一致说明扩展目录被单独更新过，
 // 这时以扩展自报的为准（它才是实际跑着的那份代码）。
 let extVersionCache = null;
+let extCapabilities = new Set();
 function extVersion() { return extReady() ? extVersionCache : null; }
-function noteExtVersion(v) { if (v) extVersionCache = String(v); }
+function noteExtVersion(v, caps) {
+  if (v) extVersionCache = String(v);
+  extCapabilities = Array.isArray(caps) ? new Set(caps) : new Set();
+}
+function extSupportsCancel() { return extCapabilities.has("rpc.cancel"); }
 function currentChannel() {
   if (nativeReady()) return "native";
   if (extWs && !extWs.closed) return "ws";
@@ -502,6 +583,10 @@ function isBlockedCdpCall(cdpMethod) {
 function isBlockedByStop(method, params) {
   if (typeof method !== "string" || isStopMethod(method)) return false;
   if (method.startsWith("page.indicator.")) return false;   // 指示器只是视觉，不拦
+  if (method === "bridge.batch") {
+    const steps = params && Array.isArray(params.steps) ? params.steps : [];
+    return steps.some((s) => s && isBlockedByStop(s.method, s.params));
+  }
   if (method === "session.send") return isBlockedCdpCall(params && params.method);
   return SIDE_EFFECT_METHODS.has(method);
 }
@@ -605,8 +690,23 @@ async function requestExtension(method, params, timeoutMs = 60000, agentId = "an
     method, tabId, agentId, agentName: effectiveAgentName,
     dispatched: false,        // 真正发到扩展后置 true（之后不可取消）
     cancelled: null,          // 取消原因（错误对象）
+    requestId: null,
     budget, agentWss: opts.clientWs || null,
   };
+  if (opts.cancelHandle && typeof opts.cancelHandle === "object") {
+    opts.cancelHandle.abort = (reason) => {
+      if (entry.settled) return false;
+      if (!entry.dispatched) {
+        entry.cancelled = reason;
+        if (typeof entry.rejectNow === "function") entry.rejectNow(reason);
+        return true;
+      }
+      if (entry.requestId && extSupportsCancel()) {
+        sendEventToExtension("rpc.cancel", { requestId: entry.requestId });
+      }
+      return false;
+    };
+  }
   inflight.add(entry);
   // 排队超时计时器：**这是「排队时间计入超时」真正生效的地方**。
   // 只在派发前重查是不够的：调用方会一直等到轮到它才得知超时（实测排队 52ms +
@@ -618,6 +718,13 @@ async function requestExtension(method, params, timeoutMs = 60000, agentId = "an
     if (typeof entry.rejectNow === "function") entry.rejectNow(entry.cancelled);
   }, Math.max(1, budget.remaining()));
   try {
+    // 关闭标签页时立即取消该 tab 队列中尚未派发的请求，避免对已死 tab 空等
+    if (method === "tabs.close" && tabId != null) {
+      cancelInflight(
+        (e) => e !== entry && String(e.tabId) === String(tabId),
+        err("TAB_GONE", `标签页 ${tabId} 正在关闭，排队请求已取消`, { method, tabId })
+      );
+    }
     // tab unhealthy 恢复窗口：上次请求超时/断连后给一点恢复时间，避免雪崩
     if (serial && tabId != null) {
       const until = tabUnhealthy.get(tabId);
@@ -696,18 +803,31 @@ function preDispatchError(entry, method, tabId, agentId, budget, phase, params) 
 async function sendExtensionRequest(entry, params, agentId, agentName) {
   const { method, tabId, budget } = entry;
   if (!extReady()) {
-    // 等重连也**消耗同一个预算**（历史 bug：这里固定 12s，与 timeoutMs 无关）。
-    // 而且必须能被取消立刻打断：否则用户按了停止，请求还要在「等重连」里再挂满 12s。
+    // 事件唤醒等待重连（消除 250ms 轮询）并共享同一预算
     const waited = await new Promise((resolve) => {
-      const startedWaiting = Date.now();
-      let cancelTimer = null;
-      const finish = (ok) => { clearInterval(t); if (cancelTimer) clearTimeout(cancelTimer); resolve(ok); };
-      const t = setInterval(() => {
-        if (extReady()) finish(true);
-        else if (budget.expired() || entry.cancelled || Date.now() - startedWaiting > 12000) finish(false);
-      }, 250);
-      cancelTimer = setTimeout(() => finish(false), Math.max(1, budget.remaining()));
-      if (cancelTimer.unref) cancelTimer.unref();
+      let done = false;
+      let timer = null;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        extReadyWaiters.delete(onReady);
+        if (timer) clearTimeout(timer);
+        if (entry.rejectNow === prevRejectNow) entry.rejectNow = origRejectNow;
+        resolve(ok);
+      };
+      const onReady = () => finish(true);
+      const origRejectNow = entry.rejectNow;
+      const prevRejectNow = (e) => {
+        finish(false);
+        if (typeof origRejectNow === "function") origRejectNow(e);
+      };
+      entry.rejectNow = prevRejectNow;
+      extReadyWaiters.add(onReady);
+      if (extReady()) return finish(true);
+      if (entry.cancelled || budget.expired()) return finish(false);
+      const waitLimit = Math.max(1, Math.min(12000, budget.remaining()));
+      timer = setTimeout(() => finish(false), waitLimit);
+      if (timer.unref) timer.unref();
     });
     if (!waited) {
       if (entry.cancelled) throw entry.cancelled;
@@ -720,6 +840,7 @@ async function sendExtensionRequest(entry, params, agentId, agentName) {
   const startedAt = Date.now();
   const remaining = budget.remaining();
   if (remaining <= 0) throw budgetExpiredError(method, tabId, budget, "pre-send");
+  entry.requestId = requestId;
   entry.dispatched = true;   // 此后不可取消：已经交给扩展了
   rpcLog("info", { method, tabId, channel, reqId: requestId, note: "dispatch" });
   return new Promise((resolve, reject) => {
@@ -727,6 +848,7 @@ async function sendExtensionRequest(entry, params, agentId, agentName) {
       const p = pending.get(requestId);
       if (!p) return; // 已被 resolve/reject 处理
       pending.delete(requestId);
+      if (extSupportsCancel()) sendEventToExtension("rpc.cancel", { requestId });
       // 标记 tab unhealthy，阻止后续同 tab 请求立刻雪崩；给恢复窗口
       if (tabId != null) tabUnhealthy.set(tabId, Date.now() + TAB_BUSY_RECOVERY_MS);
       rpcLog("warn", { method, tabId, channel, reqId: requestId, elapsedMs: Date.now() - startedAt, code: "TIMEOUT" });
@@ -735,14 +857,15 @@ async function sendExtensionRequest(entry, params, agentId, agentName) {
         details: { phase: "executing", budgetMs: budget.total, queuedMs: startedAt - (budget.deadline - budget.total) },
       }));
     }, Math.max(1, remaining));
-    pending.set(requestId, { resolve, reject, timer, method, tabId, channel, startedAt, agentWss: entry.agentWss });
+    pending.set(requestId, { resolve, reject, timer, method, tabId, channel, startedAt, deadline: budget.deadline, agentWss: entry.agentWss });
 
-    const reqPayload = { type: "request", requestId, method, params: params || {}, agentId, agentName };
+    const deadlineMs = Math.max(1, Math.round(remaining));
+    const reqPayload = { type: "request", requestId, method, params: params || {}, agentId, agentName, deadlineMs };
     try {
       if (nativeReady()) {
         nativePort.postMessage(reqPayload);
       } else if (extWs && !extWs.closed) {
-        extWs.sendJson({ id: requestId, method, params: params || {}, agentId, agentName });
+        extWs.sendJson({ id: requestId, method, params: params || {}, agentId, agentName, deadlineMs });
       } else {
         clearTimeout(timer);
         pending.delete(requestId);
@@ -931,44 +1054,57 @@ async function shutdownAndExit(code) {
       sleep(2000),
     ]);
   }
+  flushLogsSync();
   process.exit(code);
 }
 process.on("SIGTERM", () => shutdownAndExit(0));
 process.on("SIGINT", () => shutdownAndExit(0));
+process.on("exit", () => flushLogsSync());
 
-// ---------- Native Messaging（stdio） ----------
-// 循环 drain buffer，支持多帧/粘包/拆包。
-// 原实现只处理一个完整帧，粘包/多帧滞留会丢消息，导致 RPC 偶发无响应。
+// ---------- Native Messaging（stdio，零拷贝分块队列） ----------
 function setupNativeMessaging() {
-  let buffer = Buffer.alloc(0);
+  let chunks = [];
+  let totalBytes = 0;
 
   function drainBuffer() {
+    if (totalBytes < 4) return;
+    let buf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes);
+    let offset = 0;
     for (;;) {
-      // 需要至少 4 字节读出长度头
-      if (buffer.length < 4) return;
-      const expectedLength = buffer.readUInt32LE(0);
+      const remain = buf.length - offset;
+      if (remain < 4) break;
+      const expectedLength = buf.readUInt32LE(offset);
       // 防御：上限 16MB，避免脏数据导致巨型分配
       if (expectedLength > 16 * 1024 * 1024) {
         log("native frame too large, dropping buffer:", expectedLength);
-        buffer = Buffer.alloc(0);
+        chunks = [];
+        totalBytes = 0;
         return;
       }
-      if (buffer.length < 4 + expectedLength) return; // 拆包，等更多数据
-      const msgBuf = buffer.slice(4, 4 + expectedLength);
-      // 保留剩余字节（可能还有下一帧：粘包）
-      buffer = buffer.slice(4 + expectedLength);
+      if (remain < 4 + expectedLength) break; // 拆包，等更多数据
+      const msgStr = buf.toString("utf8", offset + 4, offset + 4 + expectedLength);
+      offset += 4 + expectedLength;
       try {
-        handleNativeMessage(JSON.parse(msgBuf.toString("utf8")));
+        handleNativeMessage(JSON.parse(msgStr));
       } catch (e) {
         log("native parse error:", e.message);
       }
+    }
+    if (offset >= buf.length) {
+      chunks = [];
+      totalBytes = 0;
+    } else {
+      const rest = offset > 0 ? buf.subarray(offset) : buf;
+      chunks = [rest];
+      totalBytes = rest.length;
     }
   }
 
   process.stdin.on("readable", () => {
     let chunk;
     while ((chunk = process.stdin.read()) !== null) {
-      buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
+      chunks.push(chunk);
+      totalBytes += chunk.length;
     }
     drainBuffer();
   });
@@ -992,10 +1128,19 @@ function setupNativeMessaging() {
 }
 
 function writeNative(obj) {
-  const buf = Buffer.from(JSON.stringify(obj), "utf8");
-  const header = Buffer.alloc(4);
-  header.writeUInt32LE(buf.length, 0);
-  process.stdout.write(Buffer.concat([header, buf]));
+  const json = JSON.stringify(obj);
+  const byteLen = Buffer.byteLength(json, "utf8");
+  const out = Buffer.allocUnsafe(4 + byteLen);
+  out.writeUInt32LE(byteLen, 0);
+  out.write(json, 4, byteLen, "utf8");
+  process.stdout.write(out);
+}
+
+function syncActiveStopsToExtension() {
+  clearExpiredStops();
+  for (const st of stopState.values()) {
+    sendEventToExtension("agent.stop", { tabId: st.tabId, reason: st.reason, at: st.at });
+  }
 }
 
 function handleNativeMessage(msg) {
@@ -1008,7 +1153,7 @@ function handleNativeMessage(msg) {
       onDisconnect: () => { nativePort = null; },
     };
     log("extension connected via native messaging:", msg.name || msg.client, msg.version || "");
-    noteExtVersion(msg.version);
+    noteExtVersion(msg.version, msg.capabilities);
     writeNative({
       type: "hello",
       host: HOST_NAME,
@@ -1017,6 +1162,8 @@ function handleNativeMessage(msg) {
       port: PORT,
       auth: "token",
     });
+    notifyExtReady();
+    syncActiveStopsToExtension();
     broadcastToAgent("ext.connected", { channel: "native" });
     return;
   }
@@ -1196,14 +1343,20 @@ function httpServer() {
         let rawAgentName = req.headers["x-agent-name"] || parsed.agentName || "";
         try { rawAgentName = decodeURIComponent(rawAgentName); } catch (e) { /* noop */ }
         const agentName = String(rawAgentName || "");
-        // 调用方（HTTP 客户端）提前断开时取消**尚未派发**的请求。
-        // 历史 bug：排队的请求会在客户端已经超时退出后照样被发出去——
-        // 「调用方以为失败」于是变成「稍后偷偷执行」。
+        // 调用方（HTTP 客户端）提前断开时仅取消**当前请求自身**，不误杀同 agentId 下的其他并发请求。
         let gone = false;
-        const onGone = () => { if (!gone) { gone = true; noteClientGone(agentId); } };
+        const cancelHandle = { abort: null };
+        const onGone = () => {
+          if (gone) return;
+          gone = true;
+          if (typeof cancelHandle.abort === "function") {
+            const cancelled = cancelHandle.abort(new ClientGoneError());
+            if (cancelled) log(`client gone: cancelled queued request method=${method} agent=${agentId}`);
+          }
+        };
         req.on("aborted", onGone);
         res.on("close", () => { if (!res.writableEnded) onGone(); });
-        requestExtension(method, params, timeoutMs, agentId, agentName)
+        requestExtension(method, params, timeoutMs, agentId, agentName, { cancelHandle })
           .then((result) => send(200, { ok: true, result: result === undefined ? null : result }))
           .catch((e) => {
             // 客户端已走：不用再写响应（写了也无人接收），但错误必须落到 host.log。
@@ -1228,11 +1381,13 @@ function httpServer() {
         extWs = ws;
         log("extension connected via ws /agent");
         ws.sendJson({ type: "hello", host: HOST_NAME, version: VERSION });
+        notifyExtReady();
+        syncActiveStopsToExtension();
         broadcastToAgent("ext.connected", { channel: "ws" });
         ws.on("message", (text) => {
           let msg;
           try { msg = JSON.parse(text); } catch (e) { return; }
-          if (msg.type === "hello") { noteExtVersion(msg.version); return; }
+          if (msg.type === "hello") { noteExtVersion(msg.version, msg.capabilities); return; }
           if (msg.type === "ping" || msg.type === "pong") return;
           if (msg.type === "event") {
             applyHostEvent(msg.event, msg.payload);
@@ -1255,6 +1410,7 @@ function httpServer() {
         ws.on("close", () => {
           if (extWs === ws) {
             extWs = null;
+            extCapabilities.clear();
             log("extension ws /agent disconnected");
             broadcastToAgent("ext.disconnected", {});
             // 通道断开：pending 请求必须确定结局，不能无限挂起
@@ -1318,6 +1474,11 @@ function httpServer() {
     },
   ]);
 
+  server.keepAliveTimeout = 60000;
+  server.headersTimeout = 65000;
+  server.on("connection", (sock) => {
+    if (typeof sock.setNoDelay === "function") sock.setNoDelay(true);
+  });
   const leaseTimer = setInterval(cleanupLeases, 10000); if (leaseTimer.unref) leaseTimer.unref();
   server.listen(PORT, "127.0.0.1", () => {
     log(`listening on http://127.0.0.1:${PORT}  token=${TOKEN.slice(0, 6)}…  ext=${extReady() ? "connected" : "waiting"}`);
@@ -1359,7 +1520,7 @@ function fatal(err) {
   // 诊断「为什么读不到 token」几乎总要翻 host.log，所以把路径一并给出。
   lines.push(`  日志: ${LOG_FILE}`);
   const text = lines.join("\n");
-  try { log(text); } catch (e) { /* 日志本身不可写时不再递归失败 */ }
+  try { log(text); flushLogsSync(); } catch (e) { /* 日志本身不可写时不再递归失败 */ }
   console.error(text);
   process.exit(2);
 }
@@ -1390,13 +1551,15 @@ setupNativeMessaging();
 httpServer();
 startupDone = true;
 
-// 定期清理超时 pending（超时由自身 timer 触发；此处兑底，防 timer 泄漏）
+// 定期清理超时 pending（按每条请求真实 deadline 兜底，防 timer 泄漏）
 setInterval(() => {
   const now = Date.now();
   for (const [id, p] of pending) {
-    if (p.startedAt && now - p.startedAt > 120000) {
+    const expired = p.deadline ? now > p.deadline + 5000 : (p.startedAt && now - p.startedAt > 120000);
+    if (expired) {
       clearTimeout(p.timer);
       pending.delete(id);
+      if (extSupportsCancel()) sendEventToExtension("rpc.cancel", { requestId: id });
       if (p.tabId != null) tabUnhealthy.set(p.tabId, now + TAB_BUSY_RECOVERY_MS);
       rpcLog("warn", { method: p.method, tabId: p.tabId, channel: p.channel, reqId: id, code: "TIMEOUT", note: "swept" });
       p.reject({ code: "TIMEOUT", message: `扩展响应超时(swept): ${p.method}`, method: p.method, tabId: p.tabId, channel: p.channel });
