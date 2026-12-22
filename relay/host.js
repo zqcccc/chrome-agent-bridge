@@ -375,7 +375,7 @@ function isSerialMethod(method) {
   if (method === "page.restoreActive") return false;
   return typeof method === "string" &&
     (method.startsWith("page.") ||
-     method === "session.attach" || method === "session.send" ||
+     method.startsWith("session.") ||
      ["tabs.activate", "tabs.prepare", "tabs.reload"].includes(method));
 }
 
@@ -474,6 +474,7 @@ function rpcLog(level, ctx) {
   const line = [
     `level=${level}`, `method=${ctx.method || "-"}`,
     ctx.tabId != null ? `tab=${ctx.tabId}` : "tab=-",
+    ctx.agentId ? `agent=${ctx.agentId}` : "",
     `channel=${ctx.channel || "-"}`, `reqId=${ctx.reqId || "-"}`,
     ctx.elapsedMs != null ? `elapsedMs=${ctx.elapsedMs}` : "",
     ctx.code ? `code=${ctx.code}` : "",
@@ -842,7 +843,7 @@ async function sendExtensionRequest(entry, params, agentId, agentName) {
   if (remaining <= 0) throw budgetExpiredError(method, tabId, budget, "pre-send");
   entry.requestId = requestId;
   entry.dispatched = true;   // 此后不可取消：已经交给扩展了
-  rpcLog("info", { method, tabId, channel, reqId: requestId, note: "dispatch" });
+  rpcLog("info", { method, tabId, agentId, channel, reqId: requestId, note: "dispatch" });
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       const p = pending.get(requestId);
@@ -851,13 +852,13 @@ async function sendExtensionRequest(entry, params, agentId, agentName) {
       if (extSupportsCancel()) sendEventToExtension("rpc.cancel", { requestId });
       // 标记 tab unhealthy，阻止后续同 tab 请求立刻雪崩；给恢复窗口
       if (tabId != null) tabUnhealthy.set(tabId, Date.now() + TAB_BUSY_RECOVERY_MS);
-      rpcLog("warn", { method, tabId, channel, reqId: requestId, elapsedMs: Date.now() - startedAt, code: "TIMEOUT" });
+      rpcLog("warn", { method, tabId, agentId, channel, reqId: requestId, elapsedMs: Date.now() - startedAt, code: "TIMEOUT" });
       reject(err("TIMEOUT", `扩展响应超时(${Math.round(remaining)}ms): ${method}`, {
         method, tabId, channel, elapsedMs: Date.now() - startedAt,
         details: { phase: "executing", budgetMs: budget.total, queuedMs: startedAt - (budget.deadline - budget.total) },
       }));
     }, Math.max(1, remaining));
-    pending.set(requestId, { resolve, reject, timer, method, tabId, channel, startedAt, deadline: budget.deadline, agentWss: entry.agentWss });
+    pending.set(requestId, { resolve, reject, timer, method, tabId, agentId, channel, startedAt, deadline: budget.deadline, agentWss: entry.agentWss });
 
     const deadlineMs = Math.max(1, Math.round(remaining));
     const reqPayload = { type: "request", requestId, method, params: params || {}, agentId, agentName, deadlineMs };
@@ -869,13 +870,13 @@ async function sendExtensionRequest(entry, params, agentId, agentName) {
       } else {
         clearTimeout(timer);
         pending.delete(requestId);
-        rpcLog("warn", { method, tabId, channel, reqId: requestId, code: "EXT_DISCONNECTED", note: "pre-send" });
+        rpcLog("warn", { method, tabId, agentId, channel, reqId: requestId, code: "EXT_DISCONNECTED", note: "pre-send" });
         reject(err("EXT_DISCONNECTED", "扩展连接在请求发出前断开，请重试", { method, tabId, channel }));
       }
     } catch (e) {
       clearTimeout(timer);
       pending.delete(requestId);
-      rpcLog("warn", { method, tabId, channel, reqId: requestId, code: "SEND_FAILED" });
+      rpcLog("warn", { method, tabId, agentId, channel, reqId: requestId, code: "SEND_FAILED" });
       reject(err("SEND_FAILED", String(e), { method, tabId, channel }));
     }
   });
@@ -886,7 +887,7 @@ function resolvePending(requestId, payload) {
   if (!p) return; // 可能是已超时的 stale 响应，直接丢弃，不再 resolve（避免覆盖 reject）
   clearTimeout(p.timer);
   pending.delete(requestId);
-  rpcLog("info", { method: p.method, tabId: p.tabId, channel: p.channel, reqId: requestId, elapsedMs: Date.now() - p.startedAt, note: "resolved" });
+  rpcLog("info", { method: p.method, tabId: p.tabId, agentId: p.agentId, channel: p.channel, reqId: requestId, elapsedMs: Date.now() - p.startedAt, note: "resolved" });
   p.resolve(payload);
 }
 
@@ -898,6 +899,7 @@ function rejectPending(requestId, error) {
   rpcLog("warn", {
     method: p.method,
     tabId: p.tabId,
+    agentId: p.agentId,
     channel: p.channel,
     reqId: requestId,
     elapsedMs: Date.now() - p.startedAt,
@@ -920,7 +922,7 @@ function failAllPending(code, message) {
     clearTimeout(p.timer);
     pending.delete(id);
     if (p.tabId != null) tabUnhealthy.set(p.tabId, Date.now() + TAB_BUSY_RECOVERY_MS);
-    rpcLog("warn", { method: p.method, tabId: p.tabId, channel: p.channel, reqId: id, code: code || "EXT_DISCONNECTED" });
+    rpcLog("warn", { method: p.method, tabId: p.tabId, agentId: p.agentId, channel: p.channel, reqId: id, code: code || "EXT_DISCONNECTED" });
     p.reject(err(code || "EXT_DISCONNECTED", message || "扩展通道断开", { method: p.method, tabId: p.tabId, channel: p.channel }));
   }
 }
@@ -1561,7 +1563,7 @@ setInterval(() => {
       pending.delete(id);
       if (extSupportsCancel()) sendEventToExtension("rpc.cancel", { requestId: id });
       if (p.tabId != null) tabUnhealthy.set(p.tabId, now + TAB_BUSY_RECOVERY_MS);
-      rpcLog("warn", { method: p.method, tabId: p.tabId, channel: p.channel, reqId: id, code: "TIMEOUT", note: "swept" });
+      rpcLog("warn", { method: p.method, tabId: p.tabId, agentId: p.agentId, channel: p.channel, reqId: id, code: "TIMEOUT", note: "swept" });
       p.reject({ code: "TIMEOUT", message: `扩展响应超时(swept): ${p.method}`, method: p.method, tabId: p.tabId, channel: p.channel });
     }
   }

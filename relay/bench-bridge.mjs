@@ -73,9 +73,15 @@ try {
   const evalCsp = await measure(10, () => rpcHttp.call("page.evaluate", { tabId: tabCsp, expression: "1+1" }));
   const evalCdp = await measure(15, () => rpcHttp.call("page.evalCdp", { tabId: tabNormal, expression: "1+1" }));
   const snapCompact = await measure(10, () => rpcHttp.call("page.snapshot", { tabId: tabNormal, mode: "compact" }));
-  // page.read 热池复用（首轮建池后连续 5 次）
-  await rpcHttp.readPage(`${urlNormal}?r=init`);
-  const readPool = await measure(5, (i) => rpcHttp.readPage(`${urlNormal}?r=${i}`));
+  // page.read 默认关闭（创建 → 读取 → 真实关闭）
+  const readDefault = await measure(5, (i) => rpcHttp.readPage(`${urlNormal}?r=${i}`));
+  // evalCdp 紧接 tabs.close 成对关闭延迟
+  const cdpClose = await measure(10, async () => {
+    const id = (await rpcHttp.call("tabs.create", { url: urlNormal, active: false })).tab.id;
+    await rpcHttp.call("page.waitForReady", { tabId: id, timeoutMs: 10000 });
+    await rpcHttp.call("page.evalCdp", { tabId: id, expression: "1+1" });
+    await rpcHttp.call("tabs.close", { tabId: id });
+  });
   const batch10 = await measure(5, () => rpcWs.batch(tabNormal, Array.from({ length: 10 }, (_, i) => ({
     method: i % 2 === 0 ? "page.click" : "page.evaluate",
     params: i % 2 === 0 ? { selector: "#b0" } : { expression: "1+1" },
@@ -88,9 +94,10 @@ try {
   stats("page.click (background DOM)", clickDom);
   stats("page.evaluate (normal)", evalNorm);
   stats("page.evaluate (CSP cached)", evalCsp);
-  stats("page.evalCdp (borrowed pool)", evalCdp);
+  stats("page.evalCdp (single)", evalCdp);
   stats("page.snapshot (compact 400)", snapCompact);
-  stats("page.read (warm reader pool)", readPool);
+  stats("page.read (default close)", readDefault);
+  stats("evalCdp + tabs.close (pair)", cdpClose);
   stats("bridge.batch (10 steps WS)", batch10);
 } finally {
   for (const id of createdTabs) await rpcHttp.closeQuietly(id);

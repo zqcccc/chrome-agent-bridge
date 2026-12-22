@@ -169,7 +169,7 @@
     } else if (el.tagName === "IMG") {
       t = el.alt || el.title || "";
     } else {
-      t = (el.textContent || el.innerText || "").trim().replace(/\s+/g, " ");
+      t = (el.innerText || el.textContent || "").trim().replace(/\s+/g, " ");
     }
     return t.slice(0, max);
   }
@@ -322,7 +322,7 @@
 
   // ---------- 快照 ----------
   const INTERACTIVE_TAGS = new Set(["a", "button", "input", "select", "textarea", "summary"]);
-  const INTERACTIVE_SELECTOR = 'a, button, input, select, textarea, summary, label, [role], [contenteditable=""], [contenteditable="true"]';
+  const INTERACTIVE_SELECTOR = 'a, button, input, select, textarea, summary, option, label, [role], [contenteditable]';
   const SKIP_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE"]);
 
   function buildLabelMap(scope) {

@@ -22,7 +22,7 @@ HTTP 调用格式：`POST http://127.0.0.1:8778/rpc`
   | maxLinks | number | 30 | 最多返回链接数 |
   | keepOpen | boolean | false | 新建 tab 时是否保留不关（复用已有 tab 时永不关） |
   | waitMs | number | 0 | 就绪后额外等待毫秒数（重度异步渲染页面可用） |
-  | blockResources | string[] | - | 可选屏蔽资源类型（如 `["image", "media", "font"]`），仅 Chrome 生效 |
+  | blockResources | string[] | - | 可选屏蔽资源类型（如 `["image", "media", "font"]`），仅 Chrome 生效；会短暂附着 Chrome 调试器并显示顶部调试横条 |
 
 - 返回示例：
 

@@ -156,7 +156,7 @@ const METHODS = {
       maxLinks: "number — 默认 30",
       keepOpen: "boolean — 保留新建的 tab，默认 false",
       waitMs: "number — 就绪后额外等待，上限 10000",
-      blockResources: "string[] — 可选屏蔽资源类型（如 image/media/font），仅 Chrome 生效",
+      blockResources: "string[] — 可选屏蔽资源类型（如 image/media/font），仅 Chrome 生效；会短暂附着 Chrome 调试器并显示顶部调试横条",
       timeoutMs: "number — 默认 45000",
     },
   },

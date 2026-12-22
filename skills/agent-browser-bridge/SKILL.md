@@ -84,8 +84,8 @@ const rpc = new Rpc({ agentName: "MyTask", transport: "ws" });
 await rpc.preflight();
 
 // 读网页：自动打开/复用后台 tab、处理后台未渲染、提取正文与链接、关闭本次新建的 tab
-// 纯文本读取可传 blockResources: ["image", "media", "font"] 屏蔽静态资源加速（仅 Chrome）
-const page = await rpc.readPage("https://example.com/pricing", { blockResources: ["image", "media", "font"] });
+// 仅在需要屏蔽静态资源且接受短暂 Chrome 调试横条时传 blockResources: ["image", "media", "font"]
+const page = await rpc.readPage("https://example.com/pricing");
 if (page.blocker) throw new Error(`页面受阻: ${JSON.stringify(page.blocker)}`);
 
 // 多步交互：选 tab + 等就绪 + 验可注入；结束自动关掉本次新建的 tab

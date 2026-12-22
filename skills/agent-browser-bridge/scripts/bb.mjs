@@ -19,7 +19,7 @@ const COMMANDS = {
   errors: ["[tabId]", "近期错误与错误码统计"],
   tabs: ["", "列出标签页（* 为活动页）"],
   open: ["<url> [--exact]", "打开网址：复用非活动同类 tab，否则静默新开后台 tab"],
-  read: ["<url|tabId> [--fast] [--keep-open] [--json]", "一键读网页正文、主链接与阻断诊断（--fast 屏蔽图片/媒体/字体）"],
+  read: ["<url|tabId> [--fast] [--keep-open] [--json]", "一键读网页正文、主链接与阻断诊断（--fast 屏蔽图片/媒体/字体，会短暂附着 Chrome 调试器）"],
   snap: ["<tabId> [compact|elements|a11y|text|full]", "页面快照，compact 输出 [e1] 元素编号"],
   click: ["<tabId> <selector|@e1>", "DOM 点击 el.click()"],
   "click-real": ["<tabId> <selector|@e1 | x y>", "CDP 真实鼠标点击"],

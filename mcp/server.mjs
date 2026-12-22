@@ -71,7 +71,7 @@ tool(
       tabId: tabId.optional().describe("读取已打开的标签页"),
       maxLength: z.number().int().optional().describe("正文最大字符数，默认 20000"),
       keepOpen: z.boolean().optional().describe("保留本次新建的标签页以便后续操作，默认 false"),
-      blockResources: z.array(z.enum(["image", "media", "font", "stylesheet"])).optional().describe("屏蔽资源类型以加速纯文本读取，如 [\"image\",\"media\",\"font\"]（仅 Chrome）"),
+      blockResources: z.array(z.enum(["image", "media", "font", "stylesheet"])).optional().describe("屏蔽资源类型以加速纯文本读取，如 [\"image\",\"media\",\"font\"]（仅 Chrome；会短暂附着调试器并显示顶部调试横条）"),
     },
     annotations: READ_ONLY,
   },

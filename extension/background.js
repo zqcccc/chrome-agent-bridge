@@ -240,6 +240,9 @@ function settleHostCall(id, error, result) {
 // （实测一个坏 tab 会连累后续每个调用各挂满 60s）。导航成功或 prepare 成功后清除。
 const brokenTabs = new Map();
 const BROKEN_TTL_MS = 30000;
+const NON_BROKEN_ERRORS = new Set(["ERROR_PAGE", "UNSUPPORTED_URL", "TAB_GONE"]);
+const closingTabs = new Set();
+const batchCdpScopes = new Map(); // tabId -> depth
 // 注入探测超时：chrome.tabs.sendMessage 对「content script 不存在」不会 reject、会一直挂起，
 // 必须自己加超时把「挂起」变成「快速可判定」，否则 RPC 会被拖到 CONTENT_CALL_TIMEOUT_MS。
 const PING_TIMEOUT_MS = 3000;
@@ -763,8 +766,9 @@ const INTERACTIVE_METHODS = new Set([
   "page.hover", "page.focusEl", "page.waitFor", "page.select",
   "page.clickReal", "page.typeReal", "page.uploadFile",
 ]);
+const NON_CONTROL_PAGE_METHODS = new Set(["page.info", "page.waitForReady", "page.waitForUrl"]);
 function isPageControlMethod(method) {
-  return typeof method === "string" && method.startsWith("page.") && !method.startsWith("page.indicator.");
+  return typeof method === "string" && method.startsWith("page.") && !method.startsWith("page.indicator.") && !NON_CONTROL_PAGE_METHODS.has(method);
 }
 async function dispatch(method, params, caller, reqCtx) {
   const agentName = caller?.agentName || "";
@@ -1174,7 +1178,7 @@ async function tabsResolve(params, reqCtx) {
   }
 
   const allTabs = await chrome.tabs.query(windowId !== undefined ? { windowId } : {});
-  const sameKind = allTabs.filter((t) => !isReaderPoolTab(t.id) && urlMatches(t.url || "", url, match));
+  const sameKind = allTabs.filter((t) => !closingTabs.has(t.id) && urlMatches(t.url || "", url, match));
   const protectedSameKind = sameKind.filter((t) => protectedIds.has(t.id)).length;
   const candidates = sameKind
     .filter((t) => !protectedIds.has(t.id))
@@ -1252,19 +1256,31 @@ async function tabsPrepare(tabId) {
     clearBroken(tabId);   // 注入成功 => 上下文恢复正常，解除快速失败标记
     preparedTabs.add(tabId);
   } catch (e) {
-    markBroken(tabId);
+    if (!e || !NON_BROKEN_ERRORS.has(e.code)) markBroken(tabId);
     throw e;
   }
   return { ok: true, tabId };
 }
 async function tabsClose(tabId) {
   requireTabId(tabId);
-  freezeState.delete(tabId);
-  cleanupTabCaches(tabId);
-  // 关掉一个正被「借前台」的 tab：先把活动页还给用户，否则前台会落在一个空位/随机页上。
-  await restoreBorrowed(tabId, "closing").catch(() => null);
-  await chrome.tabs.remove(tabId);
-  return { ok: true, tabId };
+  closingTabs.add(tabId);
+  try {
+    freezeState.delete(tabId);
+    cleanupTabCaches(tabId);
+    const hadCdp = cdpSessions.delete(tabId);
+    if (hadCdp) scheduleSessionSave();
+    if (borrowedCdpTabs.has(tabId)) {
+      await releaseBorrowedCdpEntry(tabId, true);
+    } else if (hadCdp) {
+      await dbgDetach(tabId).catch(() => {});
+    }
+    // 关掉一个正被「借前台」的 tab：先把活动页还给用户，否则前台会落在一个空位/随机页上。
+    await restoreBorrowed(tabId, "closing").catch(() => null);
+    await chrome.tabs.remove(tabId);
+    return { ok: true, tabId };
+  } finally {
+    closingTabs.delete(tabId);
+  }
 }
 async function tabsReload(tabId, params, reqCtx) {
   requireTabId(tabId);
@@ -1298,7 +1314,6 @@ async function pageNavigate(tabId, url, params, reqCtx) {
   if (loadPromise) {
     await loadPromise.catch((e) => {
       if (e && e.code === "ERROR_PAGE") {
-        brokenTabs.set(tabId, Date.now());
         throw e;
       }
       // 导航超时 = 页面上下文可能已销毁。打标记，让后续 evaluate 快速失败而不是每次空等
@@ -1780,6 +1795,7 @@ async function contentCall(tabId, action, args) {
 
 async function indicatorCall(tabId, payload) {
   requireTabId(tabId);
+  if (closingTabs.has(tabId)) return { ok: true, skipped: true };
   const send = () => withTimeout(
     chrome.tabs.sendMessage(tabId, { type: "bridge.indicator", ...payload }),
     PING_TIMEOUT_MS,
@@ -1788,6 +1804,7 @@ async function indicatorCall(tabId, payload) {
   );
   if (indicatorTabs.has(tabId)) {
     try {
+      if (closingTabs.has(tabId)) return { ok: true, skipped: true };
       const resp = await send();
       return resp || { ok: true };
     } catch (e) {
@@ -1795,6 +1812,7 @@ async function indicatorCall(tabId, payload) {
     }
   }
   try {
+    if (closingTabs.has(tabId)) return { ok: true, skipped: true };
     await withTimeout(
       chrome.scripting.executeScript({ target: { tabId }, files: ["indicator.js"] }),
       INJECT_TIMEOUT_MS,
@@ -1802,6 +1820,7 @@ async function indicatorCall(tabId, payload) {
       `indicator 注入超时(${INJECT_TIMEOUT_MS}ms)`
     );
     indicatorTabs.add(tabId);
+    if (closingTabs.has(tabId)) return { ok: true, skipped: true };
     const resp = await send();
     return resp || { ok: true };
   } catch (e2) {
@@ -2334,22 +2353,15 @@ function cdpScreenshot(tabId, format, quality, captureBeyondViewport) {
 // 只有集合内的 tab 才允许 session.send，且 session.detach / 调试目标卸载时移除。
 const cdpSessions = new Set();
 
-// 内部短租约借用调试器池（2s 空闲后自动 detach）：连续 evalCdp/clickReal/typeReal/screenshot 复用，
-// 避免每次调用都重新 attach/detach 引发 2.4ms+ 开销与顶栏调试横条高频闪烁；与 cdpSessions 严格隔离。
-const BORROW_CDP_IDLE_MS = 2000;
-const borrowedCdpTabs = new Map(); // tabId -> { refs, timer, attached }
+// 借用调试器池：仅在 bridge.batch 作用域内跨步复用；独立 RPC 用完立即同步 detach，与 cdpSessions 严格隔离。
+const borrowedCdpTabs = new Map(); // tabId -> { refs, attached }
 
-function clearBorrowedCdpTimer(entry) {
-  if (entry && entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
-}
-
-function releaseBorrowedCdpEntry(tabId, doDetach = true) {
+async function releaseBorrowedCdpEntry(tabId, doDetach = true) {
   const entry = borrowedCdpTabs.get(tabId);
   if (!entry) return;
-  clearBorrowedCdpTimer(entry);
   borrowedCdpTabs.delete(tabId);
   if (doDetach && !cdpSessions.has(tabId)) {
-    dbgDetach(tabId).catch(() => {});
+    await dbgDetach(tabId).catch(() => {});
   }
 }
 
@@ -2452,10 +2464,9 @@ async function withBorrowedDebugger(tabId, fn, opts = {}) {
   // 情形 1：agent 自己持有会话 → 复用它，绝不拆
   if (cdpSessions.has(tabId)) return fn(send);
 
-  // 情形 2：内部短租约池已附加 → 复用并暂停空闲归还计时
+  // 情形 2：当前 batch 作用域已附加 → 复用
   const pooled = borrowedCdpTabs.get(tabId);
   if (pooled && pooled.attached) {
-    clearBorrowedCdpTimer(pooled);
     pooled.refs++;
     try {
       return await fn(send);
@@ -2468,10 +2479,8 @@ async function withBorrowedDebugger(tabId, fn, opts = {}) {
     } finally {
       pooled.refs--;
       if (borrowedCdpTabs.get(tabId) === pooled && pooled.refs <= 0 && !cdpSessions.has(tabId)) {
-        if (opts && opts.detachImmediately) {
-          releaseBorrowedCdpEntry(tabId, true);
-        } else {
-          pooled.timer = setTimeout(() => releaseBorrowedCdpEntry(tabId, true), BORROW_CDP_IDLE_MS);
+        if ((opts && opts.detachImmediately) || !batchCdpScopes.has(tabId)) {
+          await releaseBorrowedCdpEntry(tabId, true);
         }
       }
     }
@@ -2502,7 +2511,7 @@ async function withBorrowedDebugger(tabId, fn, opts = {}) {
     return fn(send);
   }
 
-  const entry = { refs: 1, timer: null, attached: true };
+  const entry = { refs: 1, attached: true };
   borrowedCdpTabs.set(tabId, entry);
   try {
     return await fn(send);
@@ -2515,10 +2524,8 @@ async function withBorrowedDebugger(tabId, fn, opts = {}) {
   } finally {
     entry.refs--;
     if (borrowedCdpTabs.get(tabId) === entry && entry.refs <= 0 && !cdpSessions.has(tabId)) {
-      if (opts && opts.detachImmediately) {
-        releaseBorrowedCdpEntry(tabId, true);
-      } else {
-        entry.timer = setTimeout(() => releaseBorrowedCdpEntry(tabId, true), BORROW_CDP_IDLE_MS);
+      if ((opts && opts.detachImmediately) || !batchCdpScopes.has(tabId)) {
+        await releaseBorrowedCdpEntry(tabId, true);
       }
     }
   }
@@ -2926,61 +2933,6 @@ const READ_EXTRACT_FUNC = function (opts) {
   };
 };
 
-// ---------- Reader Tab 预热复用池 ----------
-// 避免高频 page.read 每次创建与销毁整套渲染进程（实测节省 ~500-700ms 冷启动开销）
-const READER_POOL_MAX = 2;
-const READER_POOL_IDLE_MS = 60000;
-const readerTabPool = []; // [{ tabId, timer }]
-const readerBusyTabs = new Set();
-
-function isReaderPoolTab(tabId) {
-  return readerBusyTabs.has(tabId) || readerTabPool.some((x) => x.tabId === tabId);
-}
-
-function removeFromReaderPool(tabId) {
-  readerBusyTabs.delete(tabId);
-  for (let i = readerTabPool.length - 1; i >= 0; i--) {
-    if (readerTabPool[i].tabId === tabId) {
-      if (readerTabPool[i].timer) clearTimeout(readerTabPool[i].timer);
-      readerTabPool.splice(i, 1);
-    }
-  }
-}
-
-async function acquireReaderTab() {
-  while (readerTabPool.length > 0) {
-    const item = readerTabPool.pop();
-    if (item.timer) clearTimeout(item.timer);
-    try {
-      const t = await chrome.tabs.get(item.tabId);
-      if (t && !t.discarded && !t.active) {
-        readerBusyTabs.add(item.tabId);
-        return item.tabId;
-      }
-      chrome.tabs.remove(item.tabId).catch(() => {});
-    } catch (e) { /* tab 已被关闭，继续取下一个 */ }
-  }
-  const created = await chrome.tabs.create({ url: "about:blank", active: false });
-  try { await chrome.tabs.update(created.id, { autoDiscardable: false }); } catch (e) { /* noop */ }
-  readerBusyTabs.add(created.id);
-  return created.id;
-}
-
-function releaseReaderTab(tabId) {
-  readerBusyTabs.delete(tabId);
-  if (readerTabPool.length >= READER_POOL_MAX) {
-    tabsClose(tabId).catch(() => {});
-    return;
-  }
-  // 归还时复位为 about:blank，释放原网页 DOM 与定时器
-  chrome.tabs.update(tabId, { url: "about:blank" }).catch(() => {});
-  const timer = setTimeout(() => {
-    removeFromReaderPool(tabId);
-    chrome.tabs.remove(tabId).catch(() => {});
-  }, READER_POOL_IDLE_MS);
-  readerTabPool.push({ tabId, timer });
-}
-
 const BLOCK_RESOURCE_PATTERNS = {
   image: ["*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.ico", "*.avif"],
   media: ["*.mp4", "*.webm", "*.mp3", "*.m4a", "*.wav", "*.ogg", "*.m3u8"],
@@ -3006,6 +2958,7 @@ async function withBlockedReadResources(tabId, blockResources, fn) {
       return await fn();
     } finally {
       await send("Network.setBlockedURLs", { urls: [] }).catch(() => {});
+      await send("Network.disable", {}).catch(() => {});
     }
   });
 }
@@ -3068,23 +3021,10 @@ async function runReadExtract(tabId, opts) {
   return cdpOut && cdpOut.result;
 }
 
-async function findReusableTabForRead(url, match) {
-  let focusedWindowId = null;
-  try { const w = await chrome.windows.getLastFocused({}); focusedWindowId = w && w.id; } catch (e) { /* noop */ }
-  const all = await chrome.tabs.query({});
-  const same = all
-    .filter((t) => !isReaderPoolTab(t.id) && urlMatches(t.url || "", url, match))
-    .filter((t) => !(t.active && (focusedWindowId == null || t.windowId === focusedWindowId)))
-    .filter((t) => !t.pinned && !t.discarded && /^(https?|file):/.test(t.url || ""))
-    .sort((a, b) => b.index - a.index);
-  return same[0] || null;
-}
-
 async function pageRead(params, reqCtx = null) {
   const opts = params || {};
   let tabId = opts.tabId != null ? Number(opts.tabId) : null;
   let reused = true;
-  let fromPool = false;
   const timeoutMs = remainingBudget(reqCtx, opts.timeoutMs || NAV_TIMEOUT_MS);
 
   if (!tabId) {
@@ -3092,10 +3032,11 @@ async function pageRead(params, reqCtx = null) {
     let targetUrl = opts.url;
     if (!/^(https?|file):\/\//i.test(targetUrl)) targetUrl = "https://" + targetUrl;
     const match = opts.match || "host";
-    const reusable = !opts.keepOpen ? await findReusableTabForRead(targetUrl, match) : null;
-    if (!opts.keepOpen && !reusable) {
-      tabId = await acquireReaderTab();
-      fromPool = true;
+    const needsBlock = !CDP_VIA_HOST && Array.isArray(opts.blockResources) && opts.blockResources.length > 0;
+    if (needsBlock) {
+      const created = await chrome.tabs.create({ url: "about:blank", active: false });
+      try { await chrome.tabs.update(created.id, { autoDiscardable: false }); } catch (e) { /* noop */ }
+      tabId = created.id;
       reused = false;
       await withBlockedReadResources(tabId, opts.blockResources, () =>
         pageNavigate(tabId, targetUrl, { waitLoad: true, timeoutMs }, reqCtx)
@@ -3142,10 +3083,7 @@ async function pageRead(params, reqCtx = null) {
       ...(data || {}),
     };
   } finally {
-    if (fromPool && tabId != null) {
-      if (opts.keepOpen) readerBusyTabs.delete(tabId);
-      else releaseReaderTab(tabId);
-    } else if (shouldClose && tabId != null) {
+    if (shouldClose && tabId != null) {
       await tabsClose(tabId).catch(() => null);
     }
   }
@@ -3205,9 +3143,24 @@ async function bridgeBatch(params, caller, reqCtx) {
         indicatorCall(defaultTabId, { action: "setControl", state: "active", agentName: firstTabCaller.agentName || "", agentId: firstTabCaller.agentId || "", fromBackground: true }).catch(() => {});
       }
     }
+    batchCdpScopes.set(defaultTabId, (batchCdpScopes.get(defaultTabId) || 0) + 1);
   }
 
-  await runSteps();
+  try {
+    await runSteps();
+  } finally {
+    if (defaultTabId != null) {
+      const left = (batchCdpScopes.get(defaultTabId) || 1) - 1;
+      if (left <= 0) {
+        batchCdpScopes.delete(defaultTabId);
+        if (!cdpSessions.has(defaultTabId)) {
+          await releaseBorrowedCdpEntry(defaultTabId, true);
+        }
+      } else {
+        batchCdpScopes.set(defaultTabId, left);
+      }
+    }
+  }
   return { ok: allOk, completed: results.length, total: steps.length, results };
 }
 
@@ -3218,7 +3171,6 @@ async function sessionAttach(tabId) {
   // 若内部短租约池正持有该 tab 的调试会话，直接升级为 agent 会话，0ms 完成 attach
   const pooled = borrowedCdpTabs.get(tabId);
   if (pooled && pooled.attached) {
-    clearBorrowedCdpTimer(pooled);
     borrowedCdpTabs.delete(tabId);
     cdpSessions.add(tabId);
     scheduleSessionSave();
@@ -3244,7 +3196,7 @@ async function sessionAttach(tabId) {
 async function sessionDetach(tabId) {
   requireTabId(tabId);
   cdpSessions.delete(tabId);
-  releaseBorrowedCdpEntry(tabId, false);
+  await releaseBorrowedCdpEntry(tabId, false);
   scheduleSessionSave();
   await dbgDetach(tabId).catch(() => { /* 未附加 / tab 已关闭：detach 本就是幂等的 */ });
   return { detached: true, tabId };
@@ -3284,12 +3236,12 @@ if (chrome.debugger && chrome.debugger.onDetach) {
 // 标签页导航或关闭时清理注入缓存与借用会话池
 if (chrome.tabs && chrome.tabs.onRemoved) {
   chrome.tabs.onRemoved.addListener((tabId) => {
-    removeFromReaderPool(tabId);
+    closingTabs.delete(tabId);
     cleanupTabCaches(tabId);
     clearBorrow(tabId);
     freezeState.delete(tabId);
     cdpSessions.delete(tabId);
-    releaseBorrowedCdpEntry(tabId, false);
+    releaseBorrowedCdpEntry(tabId, false).catch(() => {});
   });
 }
 if (chrome.webNavigation && chrome.webNavigation.onCommitted) {

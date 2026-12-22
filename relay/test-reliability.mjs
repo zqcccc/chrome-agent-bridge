@@ -221,6 +221,8 @@ async function runLive() {
     res.end(`<!doctype html><meta charset="utf-8"><title>ScrollBox</title>
     <style>html,body{margin:0;height:100%;overflow:hidden}#box{height:300px;overflow-y:auto}#inner{height:900px}</style>
     <button id="btn" onclick="window.__c=(window.__c||0)+1">Go</button>
+    <button id="btn-hidden"><style>.h{color:red}</style><span style="display:none">SECRET</span>VisibleBtn</button>
+    <div id="ce" contenteditable="plaintext-only">EditMe</div>
     <div id="box"><div id="inner">content</div></div>
     <script>
       const box = document.getElementById('box');
@@ -245,6 +247,20 @@ async function runLive() {
     const ms = performance.now() - t0;
     t("Chrome 错误页快速返回 ERROR_PAGE (<500ms)", errCode === "ERROR_PAGE" && ms < 500, `code=${errCode} ms=${ms.toFixed(1)}`);
 
+    // 2a-2. 错误页 tabs.prepare 后不污染 brokenTabs，第二次 evaluate 仍返回 ERROR_PAGE
+    const callErr = async (fn) => {
+      const s = performance.now();
+      try { await fn(); return { code: null, ms: performance.now() - s }; }
+      catch (e) { return { code: e.code, ms: performance.now() - s }; }
+    };
+    const rPrep = await callErr(() => rpc.call("tabs.prepare", { tabId: errTab }, 15000));
+    const rEval2 = await callErr(() => rpc.call("page.evaluate", { tabId: errTab, expression: "1+1" }, 15000));
+    t(
+      "错误页 tabs.prepare 后不污染 brokenTabs（均快速返回 ERROR_PAGE）",
+      rPrep.code === "ERROR_PAGE" && rPrep.ms < 500 && rEval2.code === "ERROR_PAGE" && rEval2.ms < 500,
+      `prepare=${rPrep.code}/${rPrep.ms.toFixed(1)}ms eval2=${rEval2.code}/${rEval2.ms.toFixed(1)}ms`
+    );
+
     // 2b. SPA 内滚容器识别 + 提前返回（先用 scrollLoad 验证自动识别内滚容器并激活后增长）
     const scTab = (await rpc.call("tabs.create", { url: baseUrl, active: false })).tab.id;
     createdTabs.push(scTab);
@@ -260,6 +276,50 @@ async function runLive() {
       { method: "page.snapshot", params: { mode: "compact" } },
     ]);
     t("bridge.batch 4 步全部成功且值正确", br.ok === true && br.completed === 4 && br.results[0].result.result === 30 && br.results[2].result.result >= 1 && br.results[3].result.elementCount >= 1, JSON.stringify(br));
+
+    // 2d. content.js 快照不泄露隐藏文本且包含 contenteditable="plaintext-only"
+    const snapRes = await rpc.call("page.snapshot", { tabId: scTab, mode: "compact" });
+    const snapText = String(snapRes.compact || snapRes.snapshot || "");
+    t(
+      "content.js 快照不含隐藏/style 文本且含 plaintext-only 元素",
+      snapText.includes("VisibleBtn") && snapText.includes("EditMe") && !snapText.includes("color:red") && !snapText.includes("SECRET"),
+      snapText.slice(0, 300)
+    );
+
+    // 2e. page.read 默认真实关闭（无 about:blank 滞留）
+    const readRes = await rpc.readPage(baseUrl);
+    let afterCloseCode = null;
+    try { await rpc.call("tabs.get", { tabId: readRes.tabId }); }
+    catch (e) { afterCloseCode = e.code; }
+    t(
+      "page.read 默认真实关闭 tab（tabs.get 返回 TAB_GONE）",
+      readRes.closed === true && afterCloseCode === "TAB_GONE",
+      `closed=${readRes.closed} tabId=${readRes.tabId} afterClose=${afterCloseCode}`
+    );
+
+    // 2f. page.read(keepOpen) -> evalCdp -> tabs.close 真实链路无长尾退化
+    const closeTimes = [];
+    for (let i = 0; i < 10; i++) {
+      const r = await rpc.readPage(`${baseUrl}?pair=${i}`, { keepOpen: true, waitMs: 300 });
+      try {
+        await rpc.call("page.evalCdp", { tabId: r.tabId, expression: "1+1" });
+        const tc = performance.now();
+        await rpc.call("tabs.close", { tabId: r.tabId });
+        closeTimes.push(performance.now() - tc);
+      } catch (e) {
+        await rpc.closeQuietly(r.tabId);
+        throw e;
+      }
+    }
+    closeTimes.sort((a, b) => a - b);
+    const closeP50 = closeTimes[Math.floor(closeTimes.length * 0.5)];
+    const closeP90 = closeTimes[Math.min(closeTimes.length - 1, Math.floor(closeTimes.length * 0.9))];
+    const closeMax = closeTimes[closeTimes.length - 1];
+    t(
+      "page.read(keepOpen) -> evalCdp -> tabs.close 无长尾退化 (p50<35ms, p90<100ms, max<250ms)",
+      closeP50 < 35 && closeP90 < 100 && closeMax < 250,
+      `p50=${closeP50.toFixed(1)}ms p90=${closeP90.toFixed(1)}ms max=${closeMax.toFixed(1)}ms all=[${closeTimes.map((x) => x.toFixed(1)).join(",")}]`
+    );
   } finally {
     for (const id of createdTabs) await rpc.closeQuietly(id);
     await rpc.cleanup();
